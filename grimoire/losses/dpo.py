@@ -11,6 +11,15 @@ from .utils import (
 )
 
 
+def _find_adapter_model(model):
+    """Return the module exposing PEFT ``disable_adapter()``, looking through
+    DDP (``.module``) and torch.compile (``._orig_mod``) wrappers, or None."""
+    while model is not None and not hasattr(model, "disable_adapter"):
+        inner = getattr(model, "module", None)
+        model = inner if inner is not None else getattr(model, "_orig_mod", None)
+    return model
+
+
 class DPOLoss:
     """DPO (Direct Preference Optimization) loss.
 
@@ -67,8 +76,8 @@ class DPOLoss:
             with torch.no_grad():
                 if self.ref_model is not None:
                     ref_logps = self._avg_logps(self.ref_model, input_ids, attention_mask, labels)
-                elif hasattr(model, "disable_adapter"):
-                    with _disable_grad_checkpointing(model), model.disable_adapter():
+                elif (peft_model := _find_adapter_model(model)) is not None:
+                    with _disable_grad_checkpointing(peft_model), peft_model.disable_adapter():
                         ref_logps = self._avg_logps(model, input_ids, attention_mask, labels)
                 else:
                     raise ValueError("DPOLoss requires either a ref_model, cached ref log probs in the batch, or a PEFT model with disable_adapter()")
@@ -95,13 +104,16 @@ class DPOLoss:
         chosen_rewards = self.beta * (chosen_logps - ref_chosen_logps).detach()
         rejected_rewards = self.beta * (rejected_logps - ref_rejected_logps).detach()
 
-        metrics = {
-            "chosen_rewards": chosen_rewards.mean().item(),
-            "rejected_rewards": rejected_rewards.mean().item(),
-            "reward_margin": (chosen_rewards - rejected_rewards).mean().item(),
-            "reward_accuracy": (chosen_rewards > rejected_rewards).float().mean().item(),
-            "log_odds_ratio": (pi_logratios - ref_logratios).detach().mean().item(),
-        }
+        # One GPU->CPU sync for all metrics instead of one per .item()
+        metric_keys = ("chosen_rewards", "rejected_rewards", "reward_margin", "reward_accuracy", "log_odds_ratio")
+        metric_vals = torch.stack([
+            chosen_rewards.mean(),
+            rejected_rewards.mean(),
+            (chosen_rewards - rejected_rewards).mean(),
+            (chosen_rewards > rejected_rewards).float().mean(),
+            (pi_logratios - ref_logratios).detach().mean(),
+        ]).tolist()
+        metrics = dict(zip(metric_keys, metric_vals))
 
         return loss, metrics
 

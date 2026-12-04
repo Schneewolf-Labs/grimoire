@@ -44,10 +44,13 @@ class RewardModelLoss:
         ).mean()
 
         with torch.no_grad():
-            accuracy = (rewards_chosen > rewards_rejected).float().mean().item()
-            reward_margin = (rewards_chosen - rewards_rejected).mean().item()
-            chosen_reward = rewards_chosen.mean().item()
-            rejected_reward = rewards_rejected.mean().item()
+            # One GPU->CPU sync for all metrics instead of one per .item()
+            accuracy, reward_margin, chosen_reward, rejected_reward = torch.stack([
+                (rewards_chosen > rewards_rejected).float().mean(),
+                (rewards_chosen - rewards_rejected).mean(),
+                rewards_chosen.mean(),
+                rewards_rejected.mean(),
+            ]).tolist()
 
         metrics = {
             "accuracy": accuracy,

@@ -708,6 +708,236 @@ class TestMuonOptimizer:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+# ---------------------------------------------------------------------------
+# Sync-free Adafactor / bf16 Newton-Schulz unit tests
+# ---------------------------------------------------------------------------
+
+_DEVICES = [
+    "cpu",
+    pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")),
+]
+
+
+def _reference_adafactor_step(p, state, lr, eps1=1e-30, clip_threshold=1.0, decay_rate=-0.8,
+                              weight_decay=0.0, scale_parameter=False):
+    """The original (host-syncing) Adafactor update, for numerical parity checks."""
+    grad = p.grad
+    factored = grad.dim() >= 2
+    if not state:
+        state["step"] = 0
+        if factored:
+            state["row"] = torch.zeros(grad.shape[:-1], dtype=grad.dtype, device=grad.device)
+            state["col"] = torch.zeros(grad.shape[:-2] + grad.shape[-1:], dtype=grad.dtype, device=grad.device)
+        else:
+            state["v"] = torch.zeros_like(grad)
+    state["step"] += 1
+    if scale_parameter:
+        lr = lr * max(1.0, (p.norm(2) / (p.numel() ** 0.5)).item())
+    rho = min(min(1.0 - state["step"] ** decay_rate, 1.0), 1.0 - 1e-3)
+    if factored:
+        state["row"].mul_(rho).add_(grad.pow(2).mean(dim=-1), alpha=1.0 - rho)
+        state["col"].mul_(rho).add_(grad.pow(2).mean(dim=-2), alpha=1.0 - rho)
+        r = (state["row"] / state["row"].mean(dim=-1, keepdim=True).clamp(min=eps1)).unsqueeze(-1)
+        update = grad * (r * state["col"].unsqueeze(-2)).rsqrt()
+    else:
+        state["v"].mul_(rho).add_(grad.pow(2), alpha=1.0 - rho)
+        update = grad * state["v"].clamp(min=eps1).rsqrt()
+    update_rms = (update.norm(2) / (update.numel() ** 0.5)).item()
+    if update_rms > 0:
+        update.div_(max(1.0, update_rms / clip_threshold))
+    if weight_decay > 0:
+        p.add_(p, alpha=-weight_decay * lr)
+    p.add_(update, alpha=-lr)
+
+
+class TestAdafactorParity:
+    @pytest.mark.parametrize("device", _DEVICES)
+    @pytest.mark.parametrize("shape", [(8, 6), (5,), (2, 3, 4)], ids=["factored", "unfactored", "factored3d"])
+    @pytest.mark.parametrize("scale_parameter", [False, True])
+    @pytest.mark.parametrize("weight_decay", [0.0, 0.1])
+    def test_matches_reference(self, device, shape, scale_parameter, weight_decay):
+        from grimoire.trainer import Adafactor
+
+        torch.manual_seed(0)
+        # Large init so rms_scale > 1 actually kicks in when scale_parameter=True
+        init = torch.randn(shape, device=device) * 3.0
+        p = nn.Parameter(init.clone())
+        p_ref = nn.Parameter(init.clone())
+        opt = Adafactor([p], lr=1e-2, weight_decay=weight_decay, scale_parameter=scale_parameter)
+        ref_state = {}
+
+        for _ in range(3):
+            g = torch.randn(shape, device=device)
+            p.grad = g.clone()
+            p_ref.grad = g.clone()
+            opt.step()
+            with torch.no_grad():
+                _reference_adafactor_step(p_ref, ref_state, lr=1e-2, weight_decay=weight_decay,
+                                          scale_parameter=scale_parameter)
+
+        torch.testing.assert_close(p.detach(), p_ref.detach(), rtol=1e-5, atol=1e-6)
+
+    @pytest.mark.parametrize("device", _DEVICES)
+    @pytest.mark.parametrize("shape", [(4, 4), (7,)], ids=["factored", "unfactored"])
+    def test_zero_update_is_noop(self, device, shape):
+        """Zero update: the clip denominator clamps to 1.0 — no NaN, no change.
+
+        A nonzero first step seeds the second-moment state (a factored param
+        whose *first* grad is all zeros is 0/0 in the row/col factors, both
+        before and after this change).
+        """
+        from grimoire.trainer import Adafactor
+
+        torch.manual_seed(0)
+        p = nn.Parameter(torch.randn(shape, device=device))
+        opt = Adafactor([p], lr=1e-2)
+        p.grad = torch.randn(shape, device=device)
+        opt.step()
+        before = p.detach().clone()
+        p.grad = torch.zeros(shape, device=device)
+        opt.step()
+        assert torch.isfinite(p).all()
+        torch.testing.assert_close(p.detach(), before)
+
+    @pytest.mark.parametrize("device", _DEVICES)
+    def test_momentum_with_scale_parameter_keeps_exp_avg(self, device):
+        """The scaled update must not be applied in-place to the momentum buffer."""
+        from grimoire.trainer import Adafactor
+
+        torch.manual_seed(0)
+        p = nn.Parameter(torch.randn(4, 4, device=device) * 5.0)
+        opt = Adafactor([p], lr=1e-2, beta1=0.9, scale_parameter=True)
+        p.grad = torch.randn(4, 4, device=device)
+        opt.step()
+        exp_avg = opt.state[p]["exp_avg"]
+        # After one step exp_avg = 0.1 * clipped_update, whose RMS is <= 0.1
+        rms = (exp_avg.norm() / exp_avg.numel() ** 0.5).item()
+        assert rms <= 0.1 + 1e-6
+
+
+class TestNewtonSchulz:
+    @pytest.mark.parametrize("device", _DEVICES)
+    @pytest.mark.parametrize("shape", [(16, 64), (64, 16), (32, 32)], ids=["wide", "tall", "square"])
+    def test_orthogonalizes(self, device, shape):
+        from grimoire.trainer import _newton_schulz_5
+
+        torch.manual_seed(0)
+        G = torch.randn(shape, device=device)
+        X = _newton_schulz_5(G).float()
+        assert X.shape == G.shape
+        # Rows (wide) or columns (tall) become ~orthonormal. Quintic NS targets
+        # singular values in roughly [0.7, 1.2], not exactly 1.
+        gram = X @ X.T if shape[0] <= shape[1] else X.T @ X
+        n = gram.size(0)
+        eye = torch.eye(n, device=device)
+        assert (gram - eye).abs().max().item() < 0.5
+        assert (gram.diagonal() - 1).abs().mean().item() < 0.3
+
+    @pytest.mark.parametrize("device", _DEVICES)
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_preserves_dtype(self, device, dtype):
+        from grimoire.trainer import _newton_schulz_5
+
+        G = torch.randn(8, 12, device=device, dtype=dtype)
+        assert _newton_schulz_5(G).dtype == dtype
+
+    def test_batched_3d_input_falls_back(self):
+        """>2D input (no addmm) matches the original batched-matmul formula."""
+        from grimoire.trainer import _newton_schulz_5
+
+        torch.manual_seed(0)
+        G = torch.randn(3, 8, 12)
+        a, b, c = (3.4445, -4.7750, 2.0315)
+        ref = G / (G.norm() + 1e-7)
+        for _ in range(5):
+            A = ref @ ref.transpose(-1, -2)
+            ref = a * ref + (b * A + c * A @ A) @ ref
+        torch.testing.assert_close(_newton_schulz_5(G), ref, rtol=1e-4, atol=1e-5)
+
+    @pytest.mark.skipif(
+        not (torch.cuda.is_available() and torch.cuda.is_bf16_supported()), reason="needs bf16-capable CUDA"
+    )
+    @pytest.mark.parametrize("shape", [(64, 256), (256, 64)])
+    def test_bf16_cuda_close_to_fp32_reference(self, shape):
+        from grimoire.trainer import _newton_schulz_5
+
+        torch.manual_seed(0)
+        G = torch.randn(shape)
+        ref = _newton_schulz_5(G)  # CPU: fp32 math
+        out = _newton_schulz_5(G.cuda()).cpu()
+        assert out.dtype == torch.float32
+        cos = torch.nn.functional.cosine_similarity(out.flatten(), ref.flatten(), dim=0).item()
+        assert cos > 0.999
+
+
+class _FakeDDP(nn.DataParallel):
+    """DDP-style wrapper: exposes the model only via .module (accelerate unwraps
+    DataParallel), and hides is_gradient_checkpointing like real DDP does."""
+
+    def __init__(self, module):
+        nn.Module.__init__(self)
+        self.module = module
+
+    def forward(self, *args, **kwargs):
+        return self.module(*args, **kwargs)
+
+
+class TestEvalGradCheckpointingUnwrap:
+    def test_evaluate_toggles_checkpointing_through_wrapper(self):
+        torch.manual_seed(42)
+        tmpdir = tempfile.mkdtemp()
+
+        class CkptTinyLM(TinyLM):
+            def __init__(self):
+                super().__init__()
+                self.is_gradient_checkpointing = True
+                self.calls = []
+                self.ckpt_during_forward = []
+
+            def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
+                self.is_gradient_checkpointing = True
+                self.calls.append("enable")
+
+            def gradient_checkpointing_disable(self):
+                self.is_gradient_checkpointing = False
+                self.calls.append("disable")
+
+            def forward(self, *args, **kwargs):
+                self.ckpt_during_forward.append(self.is_gradient_checkpointing)
+                return super().forward(*args, **kwargs)
+
+        try:
+            inner = CkptTinyLM()
+            config = TrainingConfig(
+                output_dir=tmpdir,
+                num_epochs=1,
+                batch_size=4,
+                mixed_precision="no",
+                gradient_checkpointing=False,
+                save_on_epoch_end=False,
+            )
+            trainer = GrimoireTrainer(
+                model=inner,
+                tokenizer=FakeTokenizer(),
+                config=config,
+                loss_fn=SFTLoss(),
+                train_dataset=make_sft_dataset(n=8),
+                eval_dataset=make_sft_dataset(n=4),
+            )
+            trainer.model = _FakeDDP(trainer.model)
+            assert not hasattr(trainer.model, "is_gradient_checkpointing")
+            inner.calls.clear()
+            inner.ckpt_during_forward.clear()
+
+            trainer.evaluate()
+
+            assert inner.calls == ["disable", "enable"]
+            assert inner.ckpt_during_forward and not any(inner.ckpt_during_forward)
+            assert inner.is_gradient_checkpointing is True
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 class TestGradientAccumulation:
     def test_gradient_accumulation_runs(self):
         torch.manual_seed(42)
