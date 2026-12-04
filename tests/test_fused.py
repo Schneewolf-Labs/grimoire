@@ -606,3 +606,279 @@ class TestFusedMixedPrecision:
         assert torch.allclose(
             bf16_logps.float()[bf16_mask], ref_logps[ref_mask], rtol=5e-2, atol=5e-2
         )
+
+
+def _has_triton():
+    try:
+        import triton  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+needs_cuda_triton = pytest.mark.skipif(
+    not (torch.cuda.is_available() and _has_triton()), reason="needs CUDA + triton"
+)
+
+# Per-dtype tolerances vs the PyTorch log_softmax+gather reference (the kernel
+# accumulates in fp32, PyTorch rounds the half-precision log_softmax output).
+_TOL = {torch.float32: 1e-5, torch.bfloat16: 3e-2, torch.float16: 5e-3}
+
+
+@contextmanager
+def _triton_enabled(enabled):
+    from grimoire.losses import utils
+
+    prev = utils._state["triton"]
+    utils._state["triton"] = enabled
+    try:
+        yield
+    finally:
+        utils._state["triton"] = prev
+
+
+def _softcap(cap):
+    return lambda logits: torch.tanh(logits / cap) * cap
+
+
+def _head_and_inputs(dtype, trainable_head, vocab=1000, hidden=32):
+    torch.manual_seed(0)
+    lm_head = nn.Linear(hidden, vocab, bias=False).cuda().to(dtype)
+    with torch.no_grad():
+        lm_head.weight.mul_(8.0)  # spread logits so the softcap actually saturates
+    lm_head.weight.requires_grad_(trainable_head)
+    h = torch.randn(2, 12, hidden, device="cuda", dtype=dtype)
+    labels = torch.randint(0, vocab, (2, 12), device="cuda")
+    labels[:, :4] = -100
+    return lm_head, h, labels
+
+
+def _logps_and_grads(lm_head, h, labels, transform, fused, chunk_size=5):
+    from grimoire.losses.utils import _head_logits, fused_per_token_logps, per_token_logps_from_logits
+
+    h = h.detach().clone().requires_grad_(True)
+    lm_head.zero_grad(set_to_none=True)
+    if fused:
+        logps, mask = fused_per_token_logps(h, lm_head, labels, chunk_size=chunk_size, logit_transform=transform)
+    else:
+        logps, mask = per_token_logps_from_logits(_head_logits(h, lm_head, transform), labels)
+    # Non-uniform upstream gradient so per-token scaling bugs can't cancel out
+    weights = torch.linspace(0.5, 1.5, mask.numel(), device=mask.device).view_as(mask)
+    (logps.float() * weights * mask).sum().backward()
+    w_grad = None if lm_head.weight.grad is None else lm_head.weight.grad.float()
+    return logps.detach(), mask, h.grad.float(), w_grad
+
+
+@needs_cuda_triton
+class TestTritonSelectiveLogSoftmax:
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    @pytest.mark.parametrize("softcap", [None, 30.0], ids=["inplace_bwd", "softcap_out_of_place_bwd"])
+    @pytest.mark.parametrize("trainable_head", [True, False], ids=["trainable_head", "frozen_head"])
+    def test_fused_matches_unfused(self, dtype, softcap, trainable_head):
+        lm_head, h, labels = _head_and_inputs(dtype, trainable_head)
+        transform = None if softcap is None else _softcap(softcap)
+        out, mask, h_grad, w_grad = _logps_and_grads(lm_head, h, labels, transform, fused=True)
+        ref, ref_mask, ref_h_grad, ref_w_grad = _logps_and_grads(lm_head, h, labels, transform, fused=False)
+
+        tol = _TOL[dtype]
+        assert out.dtype == dtype
+        assert torch.equal(mask, ref_mask)
+        assert torch.allclose(out.float()[mask], ref.float()[mask], rtol=tol, atol=tol)
+        assert torch.allclose(h_grad, ref_h_grad, rtol=tol, atol=tol * h_grad.abs().max().item())
+        if trainable_head:
+            assert torch.allclose(w_grad, ref_w_grad, rtol=tol, atol=tol * w_grad.abs().max().item())
+        else:
+            assert w_grad is None
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    @pytest.mark.parametrize("softcap", [None, 30.0], ids=["inplace_bwd", "softcap_out_of_place_bwd"])
+    def test_triton_matches_pytorch_fallback(self, dtype, softcap):
+        lm_head, h, labels = _head_and_inputs(dtype, trainable_head=True)
+        transform = None if softcap is None else _softcap(softcap)
+        out, _, h_grad, w_grad = _logps_and_grads(lm_head, h, labels, transform, fused=True)
+        with _triton_enabled(False):
+            ref, mask, ref_h_grad, ref_w_grad = _logps_and_grads(lm_head, h, labels, transform, fused=True)
+        tol = _TOL[dtype]
+        assert torch.allclose(out.float()[mask], ref.float()[mask], rtol=tol, atol=tol)
+        assert torch.allclose(h_grad, ref_h_grad, rtol=tol, atol=tol * h_grad.abs().max().item())
+        assert torch.allclose(w_grad, ref_w_grad, rtol=tol, atol=tol * w_grad.abs().max().item())
+
+    @pytest.mark.parametrize("transform", [
+        _softcap(2.0),
+        # Ends in tanh, whose backward saves its *output* — i.e. the logits tensor the
+        # kernel receives. An in-place d_logits write would silently corrupt it.
+        lambda logits: torch.tanh(logits / 2.0),
+    ], ids=["gemma_softcap", "terminal_tanh"])
+    def test_transform_backward_is_exact_in_fp32(self, transform):
+        """With a logit transform the backward must write d_logits out-of-place:
+        writing into saved logits gives grossly wrong gradients, not merely noisy ones."""
+        lm_head, h, labels = _head_and_inputs(torch.float32, trainable_head=True)
+        _, _, h_grad, w_grad = _logps_and_grads(lm_head, h, labels, transform, fused=True)
+        _, _, ref_h_grad, ref_w_grad = _logps_and_grads(lm_head, h, labels, transform, fused=False)
+        assert torch.allclose(h_grad, ref_h_grad, rtol=1e-4, atol=1e-6)
+        assert torch.allclose(w_grad, ref_w_grad, rtol=1e-4, atol=1e-6)
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    def test_no_grad(self, dtype):
+        from grimoire.losses.utils import fused_per_token_logps
+
+        lm_head, h, labels = _head_and_inputs(dtype, trainable_head=True)
+        with torch.no_grad():
+            out, mask = fused_per_token_logps(h, lm_head, labels, chunk_size=5)
+            with _triton_enabled(False):
+                ref, _ = fused_per_token_logps(h, lm_head, labels, chunk_size=5)
+        assert not out.requires_grad
+        assert out.dtype == dtype
+        assert torch.allclose(out.float()[mask], ref.float()[mask], rtol=_TOL[dtype], atol=_TOL[dtype])
+
+    def test_kernel_engaged_and_large_vocab(self):
+        """Direct call: the autograd Function is used, and vocab > one block (4096) is
+        reduced correctly by the online logsumexp."""
+        from grimoire.losses.utils import _selective_log_softmax
+
+        torch.manual_seed(0)
+        logits = (torch.randn(7, 10_000, device="cuda") * 5).requires_grad_(True)
+        target = torch.randint(0, 10_000, (7,), device="cuda")
+        out = _selective_log_softmax(logits * 1.0, target, inplace=True)
+        assert type(out.grad_fn).__name__ == "_SelectiveLogSoftmaxBackward"
+        g = torch.randn(7, device="cuda")
+        (out * g).sum().backward()
+
+        ref_logits = logits.detach().clone().requires_grad_(True)
+        ref = torch.log_softmax(ref_logits, -1).gather(1, target[:, None]).squeeze(1)
+        (ref * g).sum().backward()
+        assert torch.allclose(out, ref, rtol=1e-5, atol=1e-5)
+        assert torch.allclose(logits.grad, ref_logits.grad, rtol=1e-5, atol=1e-6)
+
+    def test_forward_model_parity_cuda(self):
+        """End-to-end through forward_per_token_logps on a CUDA HF-style model."""
+        torch.manual_seed(0)
+        model = HFStyleModel(vocab_size=500, final_logit_softcapping=5.0).cuda()
+        batch = {
+            "input_ids": torch.randint(0, 500, (2, 10), device="cuda"),
+            "attention_mask": torch.ones(2, 10, dtype=torch.long, device="cuda"),
+            "labels": torch.randint(0, 500, (2, 10), device="cuda"),
+        }
+        _run_pair(SFTLoss, model, batch, fused_chunk_size=4)
+
+
+class GradCkptModel(HFStyleModel):
+    def __init__(self):
+        super().__init__()
+        self.is_gradient_checkpointing = True
+        self.toggles = []
+
+    def gradient_checkpointing_disable(self):
+        self.is_gradient_checkpointing = False
+        self.toggles.append("off")
+
+    def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
+        self.is_gradient_checkpointing = True
+        self.toggles.append(("on", gradient_checkpointing_kwargs))
+
+
+class CompiledWrapper(nn.Module):
+    """torch.compile-style wrapper exposing the model via ._orig_mod."""
+
+    def __init__(self, module):
+        super().__init__()
+        self._orig_mod = module
+
+
+class TestDisableGradCheckpointing:
+    @pytest.mark.parametrize("wrap", [
+        lambda m: m,
+        ModuleWrapper,
+        CompiledWrapper,
+        lambda m: ModuleWrapper(CompiledWrapper(m)),
+    ], ids=["bare", "ddp", "compiled", "ddp_compiled"])
+    def test_toggles_through_wrappers(self, wrap):
+        from grimoire.losses.utils import _disable_grad_checkpointing
+
+        base = GradCkptModel()
+        with _disable_grad_checkpointing(wrap(base)):
+            assert base.is_gradient_checkpointing is False
+        assert base.is_gradient_checkpointing is True
+        assert base.toggles == ["off", ("on", {"use_reentrant": False})]
+
+    def test_peft_style_model_toggled_directly(self):
+        """PEFT models expose the toggles themselves and must not be peeled."""
+        from grimoire.losses.utils import _grad_ckpt_target
+
+        class PeftLike(GradCkptModel):
+            def __init__(self):
+                super().__init__()
+                self.module = nn.Linear(2, 2)  # a .module attribute must not be peeled
+
+            def get_base_model(self):
+                return self
+
+        peft = PeftLike()
+        assert _grad_ckpt_target(ModuleWrapper(peft)) is peft
+
+
+class HFDecoderModel(HFStyleModel):
+    """HF-style model with a separate decoder submodule (get_decoder())."""
+
+    def __init__(self, vocab_size=32, hidden_size=16):
+        super().__init__(vocab_size, hidden_size)
+        parent = self
+
+        class Decoder(nn.Module):
+            def forward(self, input_ids):
+                return SimpleNamespace(last_hidden_state=HFStyleModel._body(parent, input_ids))
+
+        self.decoder = Decoder()
+
+    def get_decoder(self):
+        return self.decoder
+
+    def forward(self, input_ids, attention_mask=None, use_cache=False,
+                output_hidden_states=False, position_ids=None, logits_to_keep=0):
+        h = self.decoder(input_ids).last_hidden_state
+        return SimpleNamespace(logits=self._head(h, logits_to_keep),
+                               hidden_states=(h,) if output_hidden_states else None)
+
+
+class TestPersistentCaptureHook:
+    def test_no_hook_accumulation_or_pinned_tensors(self):
+        from grimoire.losses.utils import _capture_states
+
+        torch.manual_seed(0)
+        model = HFDecoderModel()
+        ids = torch.randint(0, 32, (2, 10))
+        labels = ids.clone()
+        labels[:, :3] = -100
+        for _ in range(3):
+            out, mask = forward_per_token_logps(model, ids, torch.ones_like(ids), labels, fused=True)
+            out[mask].sum().backward()
+            assert len(model.decoder._forward_hooks) == 1
+            state = _capture_states[model.decoder]
+            assert state.active is False
+            assert state.captured is None
+        ref, _ = forward_per_token_logps(model, ids, torch.ones_like(ids), labels, fused=False)
+        assert torch.allclose(out[mask], ref[mask], atol=1e-6)
+
+    def test_hook_inactive_outside_fused_calls(self):
+        from grimoire.losses.utils import _capture_states
+
+        model = HFDecoderModel()
+        ids = torch.randint(0, 32, (2, 10))
+        with torch.no_grad():
+            forward_per_token_logps(model, ids, torch.ones_like(ids), ids, fused=True)
+            model(ids)  # a plain forward must not record anything
+        assert _capture_states[model.decoder].captured is None
+
+    def test_deepcopied_model_gets_its_own_capture(self):
+        torch.manual_seed(0)
+        model = HFDecoderModel()
+        ids = torch.randint(0, 32, (2, 10))
+        with torch.no_grad():
+            forward_per_token_logps(model, ids, torch.ones_like(ids), ids, fused=True)
+            clone = copy.deepcopy(model)
+            with torch.no_grad():
+                clone.lm_head.weight.mul_(2.0)
+                clone.embed.weight.add_(1.0)
+            out, mask = forward_per_token_logps(clone, ids, torch.ones_like(ids), ids, fused=True)
+            ref, _ = forward_per_token_logps(clone, ids, torch.ones_like(ids), ids, fused=False)
+        assert torch.allclose(out[mask], ref[mask], atol=1e-5)
