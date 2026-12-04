@@ -33,6 +33,7 @@ Schema (all sections optional unless noted):
       tokenize:                              # REQUIRED
         type: "sft"                          # see registry.TOKENIZERS
         max_length: 2048
+        num_proc: 8                          # optional: parallel dataset.map workers
         # any other tokenize kwargs are passed through:
         prompt_field: "prompt"
         response_field: "response"
@@ -61,6 +62,7 @@ Schema (all sections optional unless noted):
       gradient_checkpointing: true
 """
 import argparse
+import functools
 import json
 import logging
 import os
@@ -168,14 +170,17 @@ def tokenize_dataset(dataset, tokenizer, tokenize_spec: dict):
 
     kwargs = dict(tokenize_spec)
     tok_type = kwargs.pop("type", "sft")
+    num_proc = kwargs.pop("num_proc", None)
     tok_fn = get_tokenize_fn(tok_type)
 
-    # tokenize functions take (example, tokenizer, **kwargs) per-row
-    def _apply(example):
-        return tok_fn(example, tokenizer, **kwargs)
+    # tokenize functions take (example, tokenizer, **kwargs) per-row; a
+    # partial (unlike a closure) pickles for multiprocess map.
+    apply_fn = functools.partial(tok_fn, tokenizer=tokenizer, **kwargs)
 
-    cols_to_remove = dataset.column_names
-    return dataset.map(_apply, remove_columns=cols_to_remove)
+    map_kwargs = {"remove_columns": dataset.column_names}
+    if num_proc is not None:
+        map_kwargs["num_proc"] = num_proc
+    return dataset.map(apply_fn, **map_kwargs)
 
 
 def build_peft_config(spec: dict | None):

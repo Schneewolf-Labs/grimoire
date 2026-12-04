@@ -716,3 +716,237 @@ class TestPromptTruncation:
                                max_prompt_length=3, prompt_truncation="keep_start")
 
         assert result["input_ids"] == [ord("A"), ord("B"), ord("C")]
+
+
+# --- length grouping, reference-cache ordering, shared prompt tokenization --- #
+
+import torch  # noqa: E402
+import torch.nn as nn  # noqa: E402
+
+from grimoire.data import LengthGroupedSampler  # noqa: E402
+from grimoire.data.cache import cache_reference_log_probs, _forward_logps  # noqa: E402
+from grimoire.data.common import encode_prompt_response, extract_sequence_lengths  # noqa: E402
+
+
+def _variable_sft_rows(lengths):
+    return [
+        {"input_ids": [2] * n, "attention_mask": [1] * n, "labels": [-100] + [2] * (n - 1)}
+        for n in lengths
+    ]
+
+
+def _batches(indices, batch_size):
+    return [indices[i:i + batch_size] for i in range(0, len(indices), batch_size)]
+
+
+def _padding_tokens(indices, lengths, batch_size):
+    return sum(
+        max(lengths[i] for i in b) * len(b) - sum(lengths[i] for i in b)
+        for b in _batches(indices, batch_size)
+    )
+
+
+class TestExtractSequenceLengths:
+    def test_input_ids_rows(self):
+        assert extract_sequence_lengths(_variable_sft_rows([3, 1, 5])) == [3, 1, 5]
+
+    def test_preference_rows_take_max(self):
+        rows = [
+            {"chosen_input_ids": [1, 2], "rejected_input_ids": [1, 2, 3, 4]},
+            {"chosen_input_ids": [1, 2, 3], "rejected_input_ids": [1]},
+        ]
+        assert extract_sequence_lengths(rows) == [4, 3]
+
+    def test_hf_dataset_columns(self):
+        from datasets import Dataset
+        ds = Dataset.from_dict({"input_ids": [[1], [1, 2, 3], [1, 2]]})
+        assert extract_sequence_lengths(ds) == [1, 3, 2]
+
+    def test_empty_and_unknown(self):
+        assert extract_sequence_lengths([]) == []
+        with pytest.raises(ValueError, match="input_ids"):
+            extract_sequence_lengths([{"text": "hi"}])
+
+
+class TestLengthGroupedSampler:
+    def test_every_index_once_per_epoch(self):
+        lengths = [(i * 7) % 23 + 1 for i in range(103)]
+        sampler = LengthGroupedSampler(None, batch_size=4, lengths=lengths, mega_batch_mult=3)
+        for _ in range(3):
+            indices = list(sampler)
+            assert sorted(indices) == list(range(103))
+        assert len(sampler) == 103
+
+    def test_reads_sft_and_preference_datasets(self):
+        sft = _variable_sft_rows([5, 1, 9, 3])
+        assert sorted(LengthGroupedSampler(sft, batch_size=2)) == [0, 1, 2, 3]
+        assert LengthGroupedSampler(sft, batch_size=2).lengths == [5, 1, 9, 3]
+
+        pref = [
+            {"chosen_input_ids": [1] * c, "rejected_input_ids": [1] * r}
+            for c, r in [(2, 8), (4, 1), (3, 3)]
+        ]
+        sampler = LengthGroupedSampler(pref, batch_size=2)
+        assert sampler.lengths == [8, 4, 3]
+        assert sorted(sampler) == [0, 1, 2]
+
+    def test_empty_dataset(self):
+        assert list(LengthGroupedSampler([], batch_size=4)) == []
+
+    def test_longest_batch_first(self):
+        lengths = [(i * 13) % 97 + 1 for i in range(200)]
+        for seed in range(5):
+            gen = torch.Generator().manual_seed(seed)
+            sampler = LengthGroupedSampler(None, batch_size=8, lengths=lengths, mega_batch_mult=4, generator=gen)
+            assert max(lengths[i] for i in list(sampler)[:8]) == max(lengths)
+
+    def test_partial_batch_only_at_end(self):
+        lengths = list(range(1, 23))  # 22 = 5 full batches of 4 + 2
+        sampler = LengthGroupedSampler(None, batch_size=4, lengths=lengths, mega_batch_mult=2)
+        batches = _batches(list(sampler), 4)
+        # Batches within a megabatch are sorted, so every full batch is
+        # length-homogeneous; the 2-row tail comes last.
+        assert len(batches[-1]) == 2
+        assert all(len(b) == 4 for b in batches[:-1])
+
+    def test_reduces_padding(self):
+        g = torch.Generator().manual_seed(0)
+        lengths = torch.randint(1, 512, (1000,), generator=g).tolist()
+        random_order = torch.randperm(1000, generator=g).tolist()
+        sampler = LengthGroupedSampler(
+            None, batch_size=8, lengths=lengths, generator=torch.Generator().manual_seed(1),
+        )
+        grouped = _padding_tokens(list(sampler), lengths, 8)
+        baseline = _padding_tokens(random_order, lengths, 8)
+        assert grouped < baseline * 0.2
+
+    def test_reproducible_with_generator_and_varies_by_epoch(self):
+        lengths = [(i * 7) % 31 + 1 for i in range(64)]
+
+        def make():
+            return LengthGroupedSampler(
+                None, batch_size=4, lengths=lengths, mega_batch_mult=2,
+                generator=torch.Generator().manual_seed(123),
+            )
+
+        a, b = make(), make()
+        epoch1 = list(a)
+        assert epoch1 == list(b)
+        assert list(a) != epoch1  # generator advances between epochs
+
+
+class _PositionalLM(nn.Module):
+    """Tiny causal LM (cumulative-mean context) for reference-cache tests."""
+
+    def __init__(self, vocab_size=32, hidden_size=16):
+        super().__init__()
+        self.embed = nn.Embedding(vocab_size, hidden_size)
+        self.head = nn.Linear(hidden_size, vocab_size)
+
+    def forward(self, input_ids, attention_mask=None, use_cache=False, **kwargs):
+        h = self.embed(input_ids)
+        pos = torch.arange(1, input_ids.size(1) + 1, device=h.device).view(1, -1, 1)
+        return type("Out", (), {"logits": self.head(h.cumsum(1) / pos)})()
+
+
+class TestCacheReferenceOrder:
+    @staticmethod
+    def _expected(model, rows, prefix):
+        """Per-row reference logps, one unpadded row at a time (no sorting)."""
+        out = []
+        for row in rows:
+            out.append(_forward_logps(
+                model,
+                torch.tensor([row[f"{prefix}input_ids"]]),
+                torch.tensor([row[f"{prefix}attention_mask"]]),
+                torch.tensor([row[f"{prefix}labels"]]),
+                -100,
+            ).item())
+        return out
+
+    def test_preference_parity_and_order(self):
+        from grimoire.data.preference import PreferenceCollator
+        torch.manual_seed(0)
+        model = _PositionalLM().eval()
+        rows = []
+        for c, r in [(3, 9), (12, 4), (5, 5), (2, 7), (10, 11), (6, 3), (8, 2)]:
+            rows.append({
+                "chosen_input_ids": torch.randint(2, 32, (c,)).tolist(),
+                "chosen_attention_mask": [1] * c,
+                "chosen_labels": [-100] + torch.randint(2, 32, (c - 1,)).tolist(),
+                "rejected_input_ids": torch.randint(2, 32, (r,)).tolist(),
+                "rejected_attention_mask": [1] * r,
+                "rejected_labels": [-100] + torch.randint(2, 32, (r - 1,)).tolist(),
+                "row_id": len(rows),
+            })
+        with torch.no_grad():
+            exp_c = self._expected(model, rows, "chosen_")
+            exp_r = self._expected(model, rows, "rejected_")
+
+        out = cache_reference_log_probs(model, rows, PreferenceCollator(pad_token_id=0), batch_size=3)
+
+        assert [r["row_id"] for r in out] == list(range(len(rows)))
+        assert [r["ref_chosen_logps"] for r in out] == pytest.approx(exp_c, abs=1e-5)
+        assert [r["ref_rejected_logps"] for r in out] == pytest.approx(exp_r, abs=1e-5)
+
+    def test_kto_parity_and_order_hf_dataset(self):
+        from datasets import Dataset
+        from grimoire.data.kto import KTOCollator
+        torch.manual_seed(1)
+        model = _PositionalLM().eval()
+        lengths = [4, 11, 2, 7, 9, 3, 6, 5]
+        rows = [
+            {
+                "input_ids": torch.randint(2, 32, (n,)).tolist(),
+                "attention_mask": [1] * n,
+                "labels": [-100] + torch.randint(2, 32, (n - 1,)).tolist(),
+                "kto_label": i % 2 == 0,
+            }
+            for i, n in enumerate(lengths)
+        ]
+        with torch.no_grad():
+            expected = self._expected(model, rows, "")
+
+        ds = cache_reference_log_probs(model, Dataset.from_list(rows), KTOCollator(pad_token_id=0), batch_size=3)
+
+        assert [len(x) for x in ds["input_ids"]] == lengths
+        assert ds["ref_logps"] == pytest.approx(expected, abs=1e-5)
+
+
+class TestTokenizePreferenceSharedPrompt:
+    class CountingTokenizer:
+        bos_token_id = 1
+        eos_token_id = 2
+
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, text, add_special_tokens=True, **kwargs):
+            self.calls.append((text, add_special_tokens))
+            ids = [ord(c) for c in text]
+            if add_special_tokens:
+                ids = [self.bos_token_id] + ids + [self.eos_token_id]
+            return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+
+    @pytest.mark.parametrize("mode", ["keep_end", "keep_start"])
+    def test_parity_with_per_response_encoding(self, mode):
+        example = {"prompt": "system: hi; user: question", "chosen": "yes!", "rejected": "nope"}
+        tok = self.CountingTokenizer()
+        result = tokenize_preference(
+            example, tok, max_length=20, max_prompt_length=8, prompt_truncation=mode,
+        )
+        for side in ("chosen", "rejected"):
+            ref = encode_prompt_response(
+                self.CountingTokenizer(), example["prompt"], example[side],
+                max_length=20, max_prompt_length=8, prompt_truncation=mode,
+            )
+            assert result[f"{side}_input_ids"] == ref["input_ids"]
+            assert result[f"{side}_attention_mask"] == ref["attention_mask"]
+            assert result[f"{side}_labels"] == ref["labels"]
+
+    def test_prompt_tokenized_once(self):
+        tok = self.CountingTokenizer()
+        tokenize_preference({"prompt": "AB", "chosen": "CD", "rejected": "EF"}, tok)
+        prompt_calls = [c for c in tok.calls if c[0] == "AB"]
+        assert prompt_calls == [("AB", True)]
+        assert len(tok.calls) == 3  # prompt once + two responses

@@ -11,6 +11,7 @@ from tqdm.auto import tqdm
 from accelerate import Accelerator
 from accelerate.utils import set_seed
 from .config import TrainingConfig
+from .data.common import LengthGroupedSampler
 from .attention import enable_chunked_attention
 from .quantized import enable_quantized_backward, fix_lora_dtypes
 
@@ -484,10 +485,14 @@ class GrimoireTrainer:
             data_collator = loss_fn.create_collator(tokenizer.pad_token_id)
 
         # Dataloaders
+        train_sampler = None
+        if config.group_by_length:
+            train_sampler = LengthGroupedSampler(train_dataset, batch_size=config.batch_size)
         self.train_dataloader = DataLoader(
             train_dataset,
             batch_size=config.batch_size,
-            shuffle=True,
+            shuffle=train_sampler is None,
+            sampler=train_sampler,
             collate_fn=data_collator,
             num_workers=config.dataloader_num_workers,
             pin_memory=config.dataloader_pin_memory,
