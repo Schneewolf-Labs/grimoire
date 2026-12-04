@@ -1,6 +1,6 @@
 import torch
 
-from .online import OnlineMethod
+from .online import OnlineMethod, _trim_trailing_padding
 from .utils import (
     DEFAULT_FUSED_CHUNK_SIZE,
     forward_per_token_logps,
@@ -117,28 +117,45 @@ class GRPOMethod(OnlineMethod):
         # reward has all-zero advantages and carries no learning signal — mask
         # it out of the loss average instead of letting it dilute the batch.
         advantage_mask = None
-        zero_variance_frac = 0.0
+        active = None
+        n_informative = B
         if self.dynamic_sampling:
             grouped = rewards.view(B, G)
             informative = (grouped != grouped[:, :1]).any(dim=1)  # [B]
             advantage_mask = informative.repeat_interleave(G).float()  # [B*G]
-            zero_variance_frac = 1.0 - informative.float().mean().item()
+            active = advantage_mask > 0
+            n_informative = int(informative.sum().item())
 
-        # Frozen reference log-probs for the KL penalty (still no grad).
+        # Frozen reference log-probs for the KL penalty (still no grad). Rows
+        # masked out by dynamic sampling never reach the loss, so skip them.
         ref_logps = None
         if self.beta > 0:
-            ref_logps = self._reference_logps(
-                model, gen["input_ids"], gen["attention_mask"], gen["labels"]
-            )
+            if n_informative == B:
+                ref_logps = self._reference_logps(
+                    model, gen["input_ids"], gen["attention_mask"], gen["labels"]
+                )
+            elif n_informative > 0:
+                ids, mask, labels = _trim_trailing_padding(
+                    gen["input_ids"][active], gen["attention_mask"][active], gen["labels"][active],
+                )
+                active_ref = self._reference_logps(model, ids, mask, labels)
+                if active_ref is not None:
+                    ref_logps = active_ref.new_zeros(B * G)
+                    ref_logps[active] = active_ref
+            elif self._has_reference(model, required=False):
+                ref_logps = torch.zeros(B * G, device=rewards.device)
 
+        rewards_mean, rewards_std, advantages_mean = torch.stack(
+            [rewards.mean(), rewards.std(), advantages.mean()]
+        ).tolist()
         metrics = {
-            "rewards_mean": rewards.mean().item(),
-            "rewards_std": rewards.std().item(),
-            "advantages_mean": advantages.mean().item(),
+            "rewards_mean": rewards_mean,
+            "rewards_std": rewards_std,
+            "advantages_mean": advantages_mean,
             "completion_length": float(gen["completion_length"]),
         }
         if self.dynamic_sampling:
-            metrics["zero_variance_groups"] = zero_variance_frac
+            metrics["zero_variance_groups"] = 1.0 - n_informative / B
 
         return {
             "input_ids": gen["input_ids"],
@@ -174,12 +191,39 @@ class GRPOMethod(OnlineMethod):
         advantages = batch["advantages"]
         advantage_mask = batch.get("advantage_mask")
         ref_logps = batch["ref_logps"]
+        input_ids, attention_mask, labels = (
+            batch["input_ids"], batch["attention_mask"], batch["labels"],
+        )
+        metrics = dict(batch["rollout_metrics"])
+
+        # Dynamic sampling: rows masked out contribute exactly zero to the
+        # loss, so don't forward them at all.
+        if advantage_mask is not None:
+            active = advantage_mask > 0
+            n_active = int(active.sum().item())
+            if n_active == 0:
+                # Nothing to learn from. Forward one row so the loss stays
+                # graph-connected (every rank must backward under DDP).
+                per_token_logps, _ = forward_per_token_logps(
+                    model, *_trim_trailing_padding(input_ids[:1], attention_mask[:1], labels[:1]),
+                    self.label_pad_token_id, fused=self.fused, fused_chunk_size=self.fused_chunk_size,
+                )
+                metrics.update(kl=0.0, policy_loss=0.0, ratio_mean=1.0)
+                return (per_token_logps * 0.0).sum(), metrics
+            if n_active < active.numel():
+                input_ids, attention_mask, labels = _trim_trailing_padding(
+                    input_ids[active], attention_mask[active], labels[active],
+                )
+                advantages = advantages[active]
+                advantage_mask = advantage_mask[active]
+                if ref_logps is not None:
+                    ref_logps = ref_logps[active]
 
         # Policy log-probs (WITH grad) over the generated experience. The KL
         # term always uses the per-sequence average (matching ref_logps); the
         # policy term uses sum / max_new_tokens under dr_grpo (length-bias fix).
         per_token_logps, loss_mask = forward_per_token_logps(
-            model, batch["input_ids"], batch["attention_mask"], batch["labels"],
+            model, input_ids, attention_mask, labels,
             self.label_pad_token_id, fused=self.fused, fused_chunk_size=self.fused_chunk_size,
         )
         avg_logps = masked_avg_logps(per_token_logps, loss_mask)  # [B*G]
@@ -217,10 +261,8 @@ class GRPOMethod(OnlineMethod):
             kl = torch.zeros((), device=logps.device)
             loss = policy_loss
 
-        metrics = dict(batch["rollout_metrics"])
-        metrics.update(
-            kl=kl.detach().item(),
-            policy_loss=policy_loss.detach().item(),
-            ratio_mean=ratio.detach().mean().item(),
-        )
+        kl_val, policy_loss_val, ratio_mean = torch.stack([
+            kl.detach().float(), policy_loss.detach().float(), ratio.detach().mean().float(),
+        ]).tolist()
+        metrics.update(kl=kl_val, policy_loss=policy_loss_val, ratio_mean=ratio_mean)
         return loss, metrics

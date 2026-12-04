@@ -9,6 +9,7 @@ the forward passes per step for DPO, KTO, and IPO.
 import torch
 from torch.utils.data import DataLoader
 
+from .common import extract_sequence_lengths
 from ..losses.utils import _disable_grad_checkpointing, forward_per_token_logps, masked_avg_logps
 
 
@@ -64,10 +65,17 @@ def cache_reference_log_probs(
 
     device = next(ref_model.parameters()).device
 
+    # Visit examples longest-first so each batch pads to similar lengths;
+    # results are scattered back to dataset order below.
+    lengths = extract_sequence_lengths(dataset)
+    order = sorted(range(len(dataset)), key=lengths.__getitem__, reverse=True)
+    inv = torch.empty(len(order), dtype=torch.long)
+    inv[torch.tensor(order, dtype=torch.long)] = torch.arange(len(order))
+
     loader = DataLoader(
         dataset,
         batch_size=batch_size,
-        shuffle=False,
+        sampler=order,
         collate_fn=collator,
         num_workers=num_workers,
     )
@@ -113,14 +121,14 @@ def cache_reference_log_probs(
                 all_logps.append(logps.cpu())
 
     if is_preference:
-        chosen_logps = torch.cat(all_chosen_logps)
-        rejected_logps = torch.cat(all_rejected_logps)
+        chosen_logps = torch.cat(all_chosen_logps)[inv]
+        rejected_logps = torch.cat(all_rejected_logps)[inv]
         return _add_columns(dataset, {
             "ref_chosen_logps": chosen_logps.tolist(),
             "ref_rejected_logps": rejected_logps.tolist(),
         })
     else:
-        logps = torch.cat(all_logps)
+        logps = torch.cat(all_logps)[inv]
         return _add_columns(dataset, {
             "ref_logps": logps.tolist(),
         })

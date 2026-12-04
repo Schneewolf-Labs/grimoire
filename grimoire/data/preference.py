@@ -1,6 +1,6 @@
 import torch
 
-from .common import encode_prompt_response
+from .common import encode_prompt_ids, encode_prompt_response
 
 
 class PreferenceCollator:
@@ -74,16 +74,19 @@ def tokenize_preference(
         )
     """
     prompt = example[prompt_field]
+    # Tokenize the shared prompt once for both responses.
+    prompt_ids = encode_prompt_ids(
+        tokenizer, prompt,
+        max_prompt_length=max_prompt_length, prompt_truncation=prompt_truncation,
+    )
 
     chosen = encode_prompt_response(
         tokenizer, prompt, example[chosen_field],
-        max_length=max_length, max_prompt_length=max_prompt_length,
-        prompt_truncation=prompt_truncation,
+        max_length=max_length, prompt_ids=prompt_ids,
     )
     rejected = encode_prompt_response(
         tokenizer, prompt, example[rejected_field],
-        max_length=max_length, max_prompt_length=max_prompt_length,
-        prompt_truncation=prompt_truncation,
+        max_length=max_length, prompt_ids=prompt_ids,
     )
 
     return {

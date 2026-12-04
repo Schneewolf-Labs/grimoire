@@ -1,7 +1,7 @@
 import torch
 import torch.nn.functional as F
 
-from .online import OnlineMethod
+from .online import OnlineMethod, _trim_trailing_padding
 from .utils import DEFAULT_FUSED_CHUNK_SIZE
 
 
@@ -88,6 +88,7 @@ class OnlineDPOMethod(OnlineMethod):
         """
         B = batch["input_ids"].size(0)
         G = self.num_generations
+        prompt_len = batch["input_ids"].size(1)
 
         gen = self._generate_and_score(model, batch)
         rewards_grouped = gen["rewards"].view(B, G)
@@ -99,35 +100,65 @@ class OnlineDPOMethod(OnlineMethod):
         rejected_idx = row_offset + rewards_grouped.argmin(dim=1)
         order = torch.cat([chosen_idx, rejected_idx])  # [2B], chosen block first
 
-        input_ids = gen["input_ids"][order]
-        attention_mask = gen["attention_mask"][order]
-        labels = gen["labels"][order]
-        del gen
-
-        # Frozen reference over the pair batch (still no grad). Required: the
-        # DPO objective has no reference-free form.
-        ref_logps = self._reference_logps(
-            model, input_ids, attention_mask, labels, required=True
+        # The selected rows may all have stopped early: drop completion
+        # columns that are padding in every selected row.
+        input_ids, attention_mask, labels = _trim_trailing_padding(
+            gen["input_ids"][order], gen["attention_mask"][order], gen["labels"][order],
+            min_len=prompt_len + min(1, gen["completion_length"]),
         )
+        del gen
 
         chosen_rewards = rewards_grouped.max(dim=1).values
         rejected_rewards = rewards_grouped.min(dim=1).values
         # A reward-tied pair expresses no preference — mask it out of the loss
         # rather than training toward an arbitrary ordering.
         pair_mask = (chosen_rewards > rejected_rewards).float()  # [B]
+        active = pair_mask > 0
+        n_active = int(active.sum().item())
+
+        # Frozen reference over the pair batch (still no grad). Required: the
+        # DPO objective has no reference-free form. Tied pairs never reach the
+        # loss, so only the active pairs are scored.
+        if n_active == B:
+            ref_logps = self._reference_logps(
+                model, input_ids, attention_mask, labels, required=True
+            )
+            ref_chosen_logps, ref_rejected_logps = ref_logps[:B], ref_logps[B:]
+        elif n_active > 0:
+            pair_rows = torch.cat([active, active])
+            ref_logps = self._reference_logps(
+                model,
+                *_trim_trailing_padding(
+                    input_ids[pair_rows], attention_mask[pair_rows], labels[pair_rows],
+                ),
+                required=True,
+            )
+            ref_chosen_logps = ref_logps.new_zeros(B)
+            ref_rejected_logps = ref_logps.new_zeros(B)
+            ref_chosen_logps[active] = ref_logps[:n_active]
+            ref_rejected_logps[active] = ref_logps[n_active:]
+        else:
+            self._has_reference(model, required=True)  # still fail fast
+            ref_chosen_logps = torch.zeros(B, device=input_ids.device)
+            ref_rejected_logps = torch.zeros(B, device=input_ids.device)
+
+        rewards_mean, rewards_std, reward_margin = torch.stack([
+            rewards_grouped.mean(), rewards_grouped.std(),
+            (chosen_rewards - rejected_rewards).mean(),
+        ]).tolist()
         return {
             "input_ids": input_ids,
             "attention_mask": attention_mask,
             "labels": labels,
-            "ref_chosen_logps": ref_logps[:B],
-            "ref_rejected_logps": ref_logps[B:],
+            "ref_chosen_logps": ref_chosen_logps,
+            "ref_rejected_logps": ref_rejected_logps,
             "pair_mask": pair_mask,
             "rollout_metrics": {
-                "rewards_mean": rewards_grouped.mean().item(),
-                "rewards_std": rewards_grouped.std().item(),
-                "reward_margin": (chosen_rewards - rejected_rewards).mean().item(),
-                "tied_pairs": 1.0 - pair_mask.mean().item(),
-                "completion_length": float(input_ids.size(1) - batch["input_ids"].size(1)),
+                "rewards_mean": rewards_mean,
+                "rewards_std": rewards_std,
+                "reward_margin": reward_margin,
+                "tied_pairs": 1.0 - n_active / B,
+                "completion_length": float(input_ids.size(1) - prompt_len),
             },
         }
 
@@ -139,25 +170,54 @@ class OnlineDPOMethod(OnlineMethod):
             return torch.zeros((), device=batch["input_ids"].device), {}
 
         len_chosen = batch["input_ids"].size(0) // 2
+        input_ids, attention_mask, labels = (
+            batch["input_ids"], batch["attention_mask"], batch["labels"],
+        )
         ref_chosen_logps = batch["ref_chosen_logps"]
         ref_rejected_logps = batch["ref_rejected_logps"]
+        pair_mask = batch["pair_mask"]
+        metrics = dict(batch["rollout_metrics"])
+
+        # Masked-out (tied) pairs contribute exactly zero to the loss, so
+        # don't forward them at all.
+        active = pair_mask > 0
+        n_active = int(active.sum().item())
+        if n_active == 0:
+            # Nothing to learn from. Forward one pair so the loss stays
+            # graph-connected (every rank must backward under DDP).
+            rows = [0, len_chosen]
+            dummy_logps = self._avg_logps(
+                model, *_trim_trailing_padding(input_ids[rows], attention_mask[rows], labels[rows]),
+            )
+            metrics.update(
+                implicit_chosen_reward=0.0,
+                implicit_rejected_reward=0.0,
+                implicit_reward_margin=0.0,
+                implicit_reward_accuracy=0.0,
+            )
+            return (dummy_logps * 0.0).sum(), metrics
+        if n_active < len_chosen:
+            pair_rows = torch.cat([active, active])
+            input_ids, attention_mask, labels = _trim_trailing_padding(
+                input_ids[pair_rows], attention_mask[pair_rows], labels[pair_rows],
+            )
+            ref_chosen_logps = ref_chosen_logps[active]
+            ref_rejected_logps = ref_rejected_logps[active]
+            pair_mask = pair_mask[active]
+            len_chosen = n_active
 
         # Policy log-probs (WITH grad): one forward over the concatenated pairs.
-        all_logps = self._avg_logps(
-            model, batch["input_ids"], batch["attention_mask"], batch["labels"]
-        )
+        all_logps = self._avg_logps(model, input_ids, attention_mask, labels)
         chosen_logps = all_logps[:len_chosen]
         rejected_logps = all_logps[len_chosen:]
 
         # DPO loss: -log sigmoid(beta * (pi_logratio - ref_logratio))
         # With label smoothing: -(1-eps)*logsigmoid(x) - eps*logsigmoid(-x)
         # Reward-tied pairs carry no preference signal; average over the
-        # informative pairs only (pair_mask keeps the graph intact when a
-        # whole batch is tied).
+        # informative pairs only.
         pi_logratios = chosen_logps - rejected_logps
         ref_logratios = ref_chosen_logps - ref_rejected_logps
         logits_diff = self.beta * (pi_logratios - ref_logratios)
-        pair_mask = batch["pair_mask"]
         per_pair_loss = -(
             (1 - self.label_smoothing) * F.logsigmoid(logits_diff)
             + self.label_smoothing * F.logsigmoid(-logits_diff)
@@ -170,11 +230,16 @@ class OnlineDPOMethod(OnlineMethod):
         implicit_chosen = self.beta * (chosen_logps - ref_chosen_logps).detach()
         implicit_rejected = self.beta * (rejected_logps - ref_rejected_logps).detach()
 
-        metrics = dict(batch["rollout_metrics"])
+        chosen_r, rejected_r, margin, accuracy = torch.stack([
+            implicit_chosen.mean().float(),
+            implicit_rejected.mean().float(),
+            (implicit_chosen - implicit_rejected).mean().float(),
+            (implicit_chosen > implicit_rejected).float().mean(),
+        ]).tolist()
         metrics.update(
-            implicit_chosen_reward=implicit_chosen.mean().item(),
-            implicit_rejected_reward=implicit_rejected.mean().item(),
-            implicit_reward_margin=(implicit_chosen - implicit_rejected).mean().item(),
-            implicit_reward_accuracy=(implicit_chosen > implicit_rejected).float().mean().item(),
+            implicit_chosen_reward=chosen_r,
+            implicit_rejected_reward=rejected_r,
+            implicit_reward_margin=margin,
+            implicit_reward_accuracy=accuracy,
         )
         return loss, metrics

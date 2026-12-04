@@ -41,6 +41,9 @@ class TrainingConfig:
     # Data loading
     dataloader_num_workers: int = 0
     dataloader_pin_memory: bool = True
+    # Batch similar-length examples together (random megabatches sorted by
+    # length) to cut padding; the longest batch runs first to surface OOMs early.
+    group_by_length: bool = False
 
     # Logging
     logging_steps: int = 10

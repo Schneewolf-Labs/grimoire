@@ -143,7 +143,10 @@ class OnlineMethod:
         )
 
         # 2. Score completions with the reward function (the environment).
-        prompt_texts = self.tokenizer.batch_decode(repeated_ids, skip_special_tokens=True)
+        # Decode the B unique prompts once, then repeat each string G times.
+        unique_prompts = self.tokenizer.batch_decode(input_ids, skip_special_tokens=True)
+        prompt_texts = [p for p in unique_prompts for _ in range(G)]
+        del unique_prompts
         completion_texts = self.tokenizer.batch_decode(completion_ids, skip_special_tokens=True)
         del repeated_ids, completion_ids
         metadata = batch.get("metadata")
@@ -196,9 +199,22 @@ class OnlineMethod:
         """
         if self.ref_model is not None:
             return self._avg_logps(self.ref_model, input_ids, attention_mask, labels)
-        if hasattr(model, "disable_adapter"):
-            with _disable_grad_checkpointing(model), model.disable_adapter():
+        adapter_model = _unwrap_for_adapter(model)
+        if hasattr(adapter_model, "disable_adapter"):
+            with _disable_grad_checkpointing(model), adapter_model.disable_adapter():
                 return self._avg_logps(model, input_ids, attention_mask, labels)
+        self._has_reference(model, required=required)
+        return None
+
+    def _has_reference(self, model, required=False):
+        """Whether a reference policy is available (``ref_model`` or PEFT
+        ``disable_adapter()``) — without running it.
+
+        When none is available: raises if ``required``, else warns once
+        (the KL term is skipped) and returns False.
+        """
+        if self.ref_model is not None or hasattr(_unwrap_for_adapter(model), "disable_adapter"):
+            return True
         if required:
             raise ValueError(
                 f"{type(self).__name__} requires a reference policy: pass "
@@ -212,4 +228,39 @@ class OnlineMethod:
                 type(self).__name__,
             )
             self._warned_no_ref = True
-        return None
+        return False
+
+
+def _unwrap_for_adapter(model):
+    """Peel DDP (``.module``) and ``torch.compile`` (``._orig_mod``) wrappers,
+    stopping at the first level exposing ``disable_adapter()`` (the PEFT
+    model). Wrapper ``forward`` still routes through the adapter, so
+    disabling it on the inner PEFT model affects the wrapped forward too."""
+    m = model
+    for _ in range(8):
+        if hasattr(m, "disable_adapter"):
+            return m
+        if hasattr(m, "_orig_mod"):
+            m = m._orig_mod
+        elif isinstance(getattr(m, "module", None), torch.nn.Module):
+            m = m.module
+        else:
+            break
+    return m
+
+
+def _trim_trailing_padding(input_ids, attention_mask, labels, min_len=2):
+    """Drop trailing columns that are padding in every row.
+
+    Generation pads every completion to the longest one in the batch; once
+    rows are selected/filtered, the tail may be all-pad. Only the right edge
+    is cut (via the last column any row attends to), so left-padded prompts
+    are untouched. Keeps at least ``min(seq_len, min_len)`` columns.
+    """
+    seq_len = input_ids.size(1)
+    nonzero = attention_mask.bool().any(dim=0).nonzero()
+    last_pos = int(nonzero[-1]) if nonzero.numel() else -1
+    keep_len = max(last_pos + 1, min(seq_len, min_len))
+    if keep_len >= seq_len:
+        return input_ids, attention_mask, labels
+    return input_ids[:, :keep_len], attention_mask[:, :keep_len], labels[:, :keep_len]

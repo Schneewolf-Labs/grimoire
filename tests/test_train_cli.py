@@ -212,3 +212,44 @@ class TestLoadDatasetFromSpec:
     def test_no_source(self):
         with pytest.raises(ValueError, match="must include one of"):
             load_dataset_from_spec({})
+
+
+class TestTokenizeDatasetNumProc:
+    class _RecordingDataset:
+        column_names = ["prompt", "response"]
+
+        def __init__(self):
+            self.map_kwargs = None
+            self.fn = None
+
+        def map(self, fn, **kwargs):
+            self.fn = fn
+            self.map_kwargs = kwargs
+            return self
+
+    class _Tok:
+        def __call__(self, text, add_special_tokens=True, **kwargs):
+            return {"input_ids": [ord(c) for c in text]}
+
+    def test_num_proc_passed_through(self):
+        from grimoire.train import tokenize_dataset
+        ds = self._RecordingDataset()
+        tokenize_dataset(ds, self._Tok(), {"type": "sft", "max_length": 32, "num_proc": 4,
+                                            "prompt_field": "prompt", "response_field": "response"})
+        assert ds.map_kwargs == {"remove_columns": ["prompt", "response"], "num_proc": 4}
+        # num_proc is a map() argument, never forwarded to the tokenize fn
+        out = ds.fn({"prompt": "a", "response": "b"})
+        assert out["input_ids"] == [ord("a"), ord("b")]
+
+    def test_num_proc_omitted_by_default(self):
+        from grimoire.train import tokenize_dataset
+        ds = self._RecordingDataset()
+        tokenize_dataset(ds, self._Tok(), {"type": "sft", "max_length": 32})
+        assert ds.map_kwargs == {"remove_columns": ["prompt", "response"]}
+
+    def test_map_fn_is_picklable(self):
+        import pickle
+        from grimoire.train import tokenize_dataset
+        ds = self._RecordingDataset()
+        tokenize_dataset(ds, self._Tok(), {"type": "sft"})
+        pickle.dumps(ds.fn)
