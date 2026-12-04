@@ -91,3 +91,43 @@ def test_fused_logps_with_decoder_output_on_other_device_than_inputs():
         out, _ = forward_per_token_logps(model, ids, torch.ones_like(ids), labels, fused=True)
     assert out.device == ids.device
     assert torch.allclose(out[mask], ref[mask], atol=1e-4)
+
+
+@needs_cuda
+def test_hidden_states_stay_on_decoder_device(monkeypatch):
+    """Decoder output and lm_head share a device (cuda) different from the labels (cpu): the
+    [B, seq, hidden] state must reach the fused loss on the decoder's device — never copied to
+    labels.device — while the returned log-probs and mask land on labels.device."""
+    from accelerate.hooks import AlignDevicesHook, add_hook_to_module
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from grimoire.losses import utils
+
+    torch.manual_seed(0)
+    model = LlamaForCausalLM(LlamaConfig(vocab_size=320, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
+                                         num_attention_heads=4, num_key_value_heads=2)).cuda()
+    ids = torch.randint(0, 320, (2, 24))
+    labels = ids.clone()
+    labels[:, :10] = -100
+    ref, ref_mask = forward_per_token_logps(model, ids.cuda(), torch.ones_like(ids).cuda(), labels.cuda(), fused=False)
+    ref[ref_mask].mean().backward()
+    ref_grad = model.lm_head.weight.grad.clone()
+    model.zero_grad(set_to_none=True)
+
+    # Inputs/outputs on cpu, execution on cuda (as accelerate does for a model whose inputs live elsewhere)
+    add_hook_to_module(model, AlignDevicesHook(execution_device=torch.device("cuda:0"), io_same_device=True))
+    seen = []
+    real_fused = utils.fused_per_token_logps
+
+    def spy(hidden_states, *args, **kwargs):
+        seen.append(hidden_states.device)
+        return real_fused(hidden_states, *args, **kwargs)
+
+    monkeypatch.setattr(utils, "fused_per_token_logps", spy)
+    out, mask = forward_per_token_logps(model, ids, torch.ones_like(ids), labels, fused=True)
+    assert [d.type for d in seen] == ["cuda"]
+    assert out.device == labels.device and mask.device == labels.device
+    assert torch.equal(mask, ref_mask.cpu())
+    assert torch.allclose(out[mask], ref.detach().cpu()[mask], atol=1e-4)
+    out[mask].mean().backward()
+    assert torch.allclose(model.lm_head.weight.grad, ref_grad, atol=1e-5)
