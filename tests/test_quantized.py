@@ -1,4 +1,4 @@
-"""Backprop through frozen FP8/FP4 modules (grimoire/quantized.py), on CPU.
+"""Backprop through frozen FP8/FP4 modules (grimoire/quantized.py), on CPU and CUDA.
 
 transformers' FP8 kernels are GPU-only and have no backward, so the modules here stand in
 for them: same class names and parameter layout, forward computed under no_grad (so
@@ -9,10 +9,22 @@ import pytest
 import torch
 from torch import nn
 
+import grimoire.quantized as q
 from grimoire.quantized import dequantize, enable_quantized_backward, fix_lora_dtypes
 
 FP8 = getattr(torch, "float8_e4m3fn", None)
 pytestmark = pytest.mark.skipif(FP8 is None, reason="torch without float8")
+CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA")
+DEVICES = ["cpu", pytest.param("cuda", marks=CUDA)]
+E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
+
+
+def has_triton():
+    try:
+        import triton  # noqa: F401
+    except ImportError:
+        return False
+    return True
 
 
 def quantize_fp8(w, block=(4, 4)):
@@ -154,14 +166,15 @@ def test_lora_on_fp8_base_trains_in_bf16():
 class FP8GatedExperts(FP8Experts):
     """transformers' fused FP4 experts layout: gate_up_proj (E, 2I, H), down_proj (E, H, I), eager loop."""
 
-    def __init__(self, n_experts=6, hidden=8, inter=8):
+    def __init__(self, n_experts=6, hidden=8, inter=8, gate=True):
         nn.Module.__init__(self)
-        self.num_experts, self.has_gate, self.block_size, self.activation_scheme = n_experts, True, None, "dynamic"
+        self.num_experts, self.has_gate, self.block_size, self.activation_scheme = n_experts, gate, None, "dynamic"
         self.act_fn = nn.functional.silu
-        up = [quantize_fp4(torch.randn(2 * inter, hidden)) for _ in range(n_experts)]
+        up = [quantize_fp4(torch.randn((2 if gate else 1) * inter, hidden)) for _ in range(n_experts)]
         down = [quantize_fp4(torch.randn(hidden, inter)) for _ in range(n_experts)]
-        self.gate_up_proj = nn.Parameter(torch.stack([p for p, _ in up]), requires_grad=False)
-        self.gate_up_proj_scale_inv = nn.Parameter(torch.stack([s for _, s in up]), requires_grad=False)
+        name = "gate_up_proj" if gate else "up_proj"
+        setattr(self, name, nn.Parameter(torch.stack([p for p, _ in up]), requires_grad=False))
+        setattr(self, name + "_scale_inv", nn.Parameter(torch.stack([s for _, s in up]), requires_grad=False))
         self.down_proj = nn.Parameter(torch.stack([p for p, _ in down]), requires_grad=False)
         self.down_proj_scale_inv = nn.Parameter(torch.stack([s for _, s in down]), requires_grad=False)
 
@@ -173,13 +186,20 @@ class FP8GatedExperts(FP8Experts):
         with torch.no_grad():
             return input @ dequantize(weight, weight_scale_inv, input.dtype).T
 
+    def up(self, e):
+        name = "gate_up_proj" if self.has_gate else "up_proj"
+        return getattr(self, name)[e], getattr(self, name + "_scale_inv")[e]
+
+    def act(self, h):
+        return self._apply_gate(h) if self.has_gate else self.act_fn(h)
+
     def forward(self, hidden_states, top_k_index, top_k_weights):
         out = torch.zeros_like(hidden_states)
         for e in range(self.num_experts):
             tok, pos = torch.where(top_k_index == e)
             if len(tok) == 0:
                 continue
-            h = self._apply_gate(self.linear(hidden_states[tok], self.gate_up_proj[e], self.gate_up_proj_scale_inv[e]))
+            h = self.act(self.linear(hidden_states[tok], *self.up(e)))
             h = self.linear(h, self.down_proj[e], self.down_proj_scale_inv[e])
             out.index_add_(0, tok, h * top_k_weights[tok, pos, None])
         return out
@@ -188,31 +208,176 @@ class FP8GatedExperts(FP8Experts):
         out = torch.zeros_like(x)
         for e in range(self.num_experts):
             tok, pos = torch.where(top_k_index == e)
-            gu = dequantize(self.gate_up_proj[e], self.gate_up_proj_scale_inv[e], x.dtype)
+            gu = dequantize(*self.up(e), x.dtype)
             dn = dequantize(self.down_proj[e], self.down_proj_scale_inv[e], x.dtype)
-            out = out.index_add(0, tok, (self._apply_gate(x[tok] @ gu.T) @ dn.T) * top_k_weights[tok, pos, None])
+            out = out.index_add(0, tok, (self.act(x[tok] @ gu.T) @ dn.T) * top_k_weights[tok, pos, None])
         return out
 
 
-def test_grouped_experts_match_eager_and_dense_grads(monkeypatch):
-    import grimoire.quantized as q
-    monkeypatch.setattr(q, "_EXPERT_CHUNK", 2)                  # several chunks, some with gaps
+def fake_grouped_mm(a, b, offs):
+    """torch._grouped_mm semantics (2D a, 3D b, int32 cumulative row offsets) as a per-group loop."""
+    assert offs.dtype == torch.int32 and offs.device == a.device and len(offs) == b.shape[0]
+    bounds = [0] + offs.tolist()
+    return torch.cat([a[lo:hi] @ b[i] for i, (lo, hi) in enumerate(zip(bounds, bounds[1:]))])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("gate", [True, False])
+@pytest.mark.parametrize("chunk", [1, 2, 32])                     # one expert per chunk, chunks with gaps, one chunk
+@pytest.mark.parametrize("grouped_mm", ["torch", "fake"])
+def test_grouped_experts_match_eager_and_dense_grads(monkeypatch, device, gate, chunk, grouped_mm):
+    if grouped_mm == "fake":
+        if device == "cpu":
+            pytest.skip("the grouped_mm branch is CUDA-only")
+        monkeypatch.setattr(torch, "_grouped_mm", fake_grouped_mm, raising=False)
+    monkeypatch.setattr(q, "_EXPERT_CHUNK", chunk)
+    monkeypatch.setitem(q._state, "kernel", False)              # no hub kernel download: dequant + grouped matmul
+    monkeypatch.setitem(q._state, "grouped_mm", True)
+    built = []
+
+    class CountingSchedule(q._ExpertSchedule):
+        @property
+        def chunks(self):
+            if self._chunks is None:
+                built.append(len(self.counts))
+            return super().chunks
+
+    monkeypatch.setattr(q, "_ExpertSchedule", CountingSchedule)
     torch.manual_seed(0)
-    exp = FP8GatedExperts()
-    x = torch.randn(5, 8)
-    idx = torch.tensor([[0, 2], [2, 4], [4, 0], [0, 2], [5, 2]])  # experts 1 and 3 never hit
-    wts = torch.softmax(torch.randn(5, 2), -1)
-
-    eager = exp(x, idx, wts)
-    assert enable_quantized_backward(exp) == 1
-    xg = x.clone().requires_grad_(True)
-    grouped = exp(xg, idx, wts)
-    assert torch.allclose(grouped, eager, atol=1e-5, rtol=1e-4)
-
-    grouped.pow(2).sum().backward()
-    xr = x.clone().requires_grad_(True)
-    exp.dense(xr, idx, wts).pow(2).sum().backward()
-    assert torch.allclose(xg.grad, xr.grad, atol=1e-4, rtol=1e-4)
+    exp = FP8GatedExperts(gate=gate).to(device)
+    x = torch.randn(5, 8, device=device)
+    idx = torch.tensor([[0, 2], [2, 4], [4, 0], [0, 2], [5, 2]], device=device)   # experts 1 and 3 never hit
+    wts = torch.softmax(torch.randn(5, 2, device=device), -1)
 
     with torch.no_grad():
-        assert torch.allclose(exp(x, idx, wts), eager, atol=1e-5, rtol=1e-4)
+        eager = exp(x, idx, wts)
+    assert enable_quantized_backward(exp) == 1
+    xg, wg = x.clone().requires_grad_(True), wts.clone().requires_grad_(True)
+    grouped = exp(xg, idx, wg)
+    torch.testing.assert_close(grouped, eager, atol=1e-5, rtol=1e-4)
+
+    grouped.pow(2).sum().backward()
+    assert built == [6]                                          # one schedule, shared by 2 forwards + 2 backwards
+    xr, wr = x.clone().requires_grad_(True), wts.clone().requires_grad_(True)
+    exp.dense(xr, idx, wr).pow(2).sum().backward()
+    torch.testing.assert_close(xg.grad, xr.grad, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(wg.grad, wr.grad, atol=1e-4, rtol=1e-4)
+
+    with torch.no_grad():
+        torch.testing.assert_close(exp(x, idx, wts), eager, atol=1e-5, rtol=1e-4)
+
+
+def test_grouped_dense_standalone_matches_per_expert_matmul():
+    torch.manual_seed(0)
+    weight, scale = quantize_fp4(torch.randn(4 * 6, 16))
+    weight, scale = weight.view(4, 6, 8), scale.view(4, 6, 2)
+    counts = [2, 0, 3, 1]
+    x = torch.randn(sum(counts), 16)
+    out = q._grouped_dense(x, weight, scale, counts, transpose=True)
+    dense = dequantize(weight, scale, torch.float32)
+    rows = torch.repeat_interleave(torch.arange(4), torch.tensor(counts))
+    torch.testing.assert_close(out, torch.einsum("ni,noi->no", x, dense[rows]))
+
+
+def reference_dequant(weight, scale, dtype):
+    """Dense float32 decode + per-element block scale, from first principles, on CPU."""
+    if weight.dtype in (torch.int8, torch.uint8):
+        u8 = weight.cpu().view(torch.uint8).long()
+        vals = torch.tensor(E2M1)[torch.stack([u8 & 0xF, u8 >> 4], dim=-1).flatten(-2)]
+    else:
+        vals = weight.cpu().float()
+    rows, cols = vals.shape[-2:]
+    s = scale.cpu().float()
+    s = s.repeat_interleave(rows // s.shape[-2], dim=-2).repeat_interleave(cols // s.shape[-1], dim=-1)
+    return (vals * s).to(dtype)
+
+
+def random_quantized(shape, wdtype, scale_grid, device, scale_dtype=torch.float32, seed=0):
+    """Random bytes (every FP4 nibble / FP8 code, incl. FP8 NaN/inf) and positive block scales."""
+    g = torch.Generator().manual_seed(seed)
+    packed = (*shape[:-1], shape[-1] // 2) if wdtype in (torch.int8, torch.uint8) else shape
+    weight = torch.randint(0, 256, packed, dtype=torch.uint8, generator=g).view(wdtype)
+    scale = torch.exp2(torch.randint(-6, 6, scale_grid, generator=g).float()) * (1 + torch.rand(scale_grid, generator=g))
+    return weight.to(device), scale.to(scale_dtype).to(device)
+
+
+FP8_DTYPES = [d for d in (FP8, getattr(torch, "float8_e5m2", None)) if d is not None]
+CASES = {                                       # weight shape (unpacked), scale grid -> block (r, c)
+    "2d": ((16, 32), (4, 8)),                   # (4, 4)
+    "2d-tall": ((12, 24), (4, 2)),              # (3, 12)
+    "2d-narrow": ((8, 16), (8, 8)),             # (1, 2): the smallest FP4 block
+    "3d": ((3, 8, 16), (3, 2, 4)),              # per-expert scales
+    "3d-shared": ((2, 6, 20), (3, 5)),          # one 2D scale grid broadcast across experts
+    "4d": ((2, 2, 4, 8), (2, 2, 2, 2)),
+}
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("wdtype", [torch.int8, torch.uint8, *FP8_DTYPES], ids=str)
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32], ids=str)
+def test_dequantize_matches_reference(device, wdtype, case, dtype):
+    shape, grid = CASES[case]
+    weight, scale = random_quantized(shape, wdtype, grid, device)
+    out = dequantize(weight, scale, dtype)
+    assert out.shape == shape and out.dtype == dtype and out.device == weight.device
+    torch.testing.assert_close(out.cpu(), reference_dequant(weight, scale, dtype), rtol=0, atol=0, equal_nan=True)
+    if device == "cuda" and has_triton():                        # the fused kernel handled it, exactly
+        fused = q._dequantize_triton(weight, scale, dtype)
+        assert fused is not None
+        torch.testing.assert_close(fused, out, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("triton", [True, False])
+def test_dequantize_scale_dtypes(monkeypatch, device, triton):
+    monkeypatch.setitem(q._state, "triton", triton)
+    scale_dtypes = [torch.float32, torch.bfloat16, torch.float16]
+    if hasattr(torch, "float8_e8m0fnu"):                         # UE8M0, as DeepSeek-V4's FP4 experts ship
+        scale_dtypes.append(torch.float8_e8m0fnu)
+    for sd in scale_dtypes:
+        for wdtype in (torch.int8, FP8):
+            weight, scale = random_quantized((2, 8, 64), wdtype, (2, 8, 2), device, scale_dtype=sd)
+            torch.testing.assert_close(dequantize(weight, scale).cpu(), reference_dequant(weight, scale, torch.bfloat16),
+                                       rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_dequantize_fallbacks_and_errors(device):
+    # FP4 with an odd block width: two nibbles of a byte straddle scales, so the kernel declines.
+    weight, scale = random_quantized((6, 12), torch.int8, (2, 4), device)
+    assert q._dequantize_triton(weight, scale, torch.bfloat16) is None
+    torch.testing.assert_close(dequantize(weight, scale).cpu(), reference_dequant(weight, scale, torch.bfloat16))
+
+    # 1D (per-column) and scalar scales.
+    for s in (torch.rand(12, device=device), torch.tensor(0.5, device=device)):
+        assert q._dequantize_triton(weight, s, torch.float32) is None
+        expected = reference_dequant(weight, torch.ones(1, 1), torch.float32) * s.cpu()
+        torch.testing.assert_close(dequantize(weight, s, torch.float32).cpu(), expected, rtol=0, atol=0)
+
+    # Non-contiguous FP8 and a float32 weight: decoded correctly, input never scaled in place.
+    w8, s8 = random_quantized((8, 16), FP8, (2, 4), device)
+    torch.testing.assert_close(dequantize(w8.t(), s8.t(), torch.float32).cpu(),
+                               reference_dequant(w8.t().contiguous(), s8.t(), torch.float32), equal_nan=True)
+    wf = torch.randn(4, 8, device=device)
+    before = wf.clone()
+    dequantize(wf, torch.full((2, 2), 3.0, device=device), torch.float32)
+    assert torch.equal(wf, before)
+
+    # Grid that doesn't divide the weight.
+    with pytest.raises(ValueError, match="not divisible"):
+        dequantize(*random_quantized((6, 12), torch.int8, (4, 4), device))
+    with pytest.raises(ValueError, match="not divisible"):
+        dequantize(*random_quantized((8, 12), FP8, (3, 4), device))
+
+    # Empty expert selection (e.g. index_select of no experts).
+    w0, s0 = random_quantized((0, 8, 16), torch.int8, (0, 2, 2), device)
+    assert dequantize(w0, s0).shape == (0, 8, 16)
+
+
+@CUDA
+def test_dequantize_without_triton_matches_fused(monkeypatch):
+    weight, scale = random_quantized((4, 32, 64), torch.int8, (4, 32, 2), "cuda")
+    fused = dequantize(weight, scale)
+    monkeypatch.setitem(q._state, "triton", False)
+    torch.testing.assert_close(dequantize(weight, scale), fused, rtol=0, atol=0)
