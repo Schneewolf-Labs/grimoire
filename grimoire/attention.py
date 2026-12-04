@@ -34,14 +34,13 @@ def _attention_block(query, key, value, mask, sinks, scaling):
     """
     b, h, q, d = query.shape
     hkv = key.shape[1]
-    qg = query.reshape(b, hkv, (h // hkv) * q, d)            # heads of one KV group are contiguous
-    logits = torch.matmul(qg, key.transpose(2, 3)).view(b, h, q, -1) * scaling
+    qg = (query * scaling).reshape(b, hkv, (h // hkv) * q, d)   # scale q, not the (q x k) logits
+    logits = torch.matmul(qg, key.transpose(2, 3)).view(b, h, q, -1)
     if mask is not None:
         logits = logits + mask
     if sinks is not None:
         logits = torch.cat([logits, sinks.reshape(1, -1, 1, 1).expand(b, -1, q, 1).to(logits.dtype)], dim=-1)
-    logits = logits - logits.max(dim=-1, keepdim=True).values
-    probs = F.softmax(logits, dim=-1, dtype=logits.dtype)
+    probs = F.softmax(logits, dim=-1, dtype=logits.dtype)       # subtracts the row max itself
     if sinks is not None:
         probs = probs[..., :-1]
     probs = probs.to(value.dtype).reshape(b, hkv, (h // hkv) * q, -1)

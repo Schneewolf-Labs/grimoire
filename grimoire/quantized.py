@@ -25,9 +25,11 @@ and float8 counts, so LoRA weights on an FP8 linear would be created in FP8.
 
 from __future__ import annotations
 
+import itertools
 import logging
 
 import torch
+import torch.nn.functional as F
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +38,11 @@ _QUANT_LINEARS = ("FP8Linear",)
 _QUANT_GROUPED = ("FP8GroupedLinear",)
 _QUANT_EXPERTS = ("FP8Experts",)
 _EXPERT_CHUNK = 32           # experts dequantized together in the grouped path (~1.6 GB bf16 on DSV4-Flash)
-_state = {"kernel": True, "grouped_mm": True}
+_state = {"kernel": True, "grouped_mm": True, "triton": True}
+_FP8_WEIGHTS = tuple(getattr(torch, n) for n in ("float8_e4m3fn", "float8_e5m2") if hasattr(torch, n))
+_LUTS: dict = {}                 # (kind, dtype, device) -> float32 decode table
+_KERNELS: dict = {}              # "triton" -> compiled dequant kernels, or None without triton
+tl = None                        # triton.language, bound by _triton_kernels() (triton is optional)
 
 
 def _fp8_dtypes() -> tuple:
@@ -48,29 +54,132 @@ def is_quantized_weight(w: torch.Tensor) -> bool:
     return w.element_size() == 1
 
 
+def _lut(kind: str, device: torch.device, dtype: torch.dtype | None = None) -> torch.Tensor:
+    """Cached float32 decode tables: ``fp4`` (16 codes), ``fp4_byte`` (256 bytes x 2 nibbles), ``fp8`` (256 bytes)."""
+    key = (kind, dtype, device)
+    if key not in _LUTS:
+        if kind == "fp4":
+            lut = torch.tensor(_FP4_E2M1, dtype=torch.float32, device=device)
+        elif kind == "fp4_byte":
+            b = torch.arange(256, device=device)
+            lut = _lut("fp4", device)[torch.stack([b & 0xF, b >> 4], dim=-1)]
+        else:
+            lut = torch.arange(256, dtype=torch.uint8, device=device).view(dtype).to(torch.float32)
+        _LUTS[key] = lut.contiguous()
+    return _LUTS[key]
+
+
+def _triton_kernels():
+    """The fused dequant kernels, compiled lazily; ``None`` when triton isn't installed."""
+    global tl                    # module-level: triton resolves kernel annotations through the module globals
+    if "triton" not in _KERNELS:
+        try:
+            import triton
+            import triton.language as tl
+        except ImportError:
+            _KERNELS["triton"] = None
+            return None
+
+        @triton.jit
+        def fp4_kernel(w_ptr, s_ptr, lut_ptr, out_ptr, n, rows, cols_p, block_r, block_c, s_cols, s_batch,
+                       BLOCK: tl.constexpr):
+            # One packed byte -> two adjacent outputs; block_c is even, so both share one scale.
+            p = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+            m = p < n
+            byte = tl.load(w_ptr + p, mask=m, other=0).to(tl.int32)
+            row = p // cols_p
+            batch, r = row // rows, row % rows
+            s = tl.load(s_ptr + batch * s_batch + (r // block_r) * s_cols + (2 * (p % cols_p)) // block_c, mask=m)
+            lo = tl.load(lut_ptr + (byte & 0xF), mask=m) * s
+            hi = tl.load(lut_ptr + (byte >> 4), mask=m) * s
+            tl.store(out_ptr + 2 * p, lo.to(out_ptr.dtype.element_ty), mask=m)
+            tl.store(out_ptr + 2 * p + 1, hi.to(out_ptr.dtype.element_ty), mask=m)
+
+        @triton.jit
+        def fp8_kernel(w_ptr, s_ptr, lut_ptr, out_ptr, n, rows, cols, block_r, block_c, s_cols, s_batch,
+                       BLOCK: tl.constexpr):
+            # Bytes decoded through a LUT: native fp8 loads don't compile on Ampere.
+            p = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+            m = p < n
+            byte = tl.load(w_ptr + p, mask=m, other=0).to(tl.int32)
+            row = p // cols
+            batch, r = row // rows, row % rows
+            s = tl.load(s_ptr + batch * s_batch + (r // block_r) * s_cols + (p % cols) // block_c, mask=m)
+            v = tl.load(lut_ptr + byte, mask=m) * s
+            tl.store(out_ptr + p, v.to(out_ptr.dtype.element_ty), mask=m)
+
+        _KERNELS["triton"] = (triton.cdiv, fp4_kernel, fp8_kernel)
+    return _KERNELS["triton"]
+
+
+def _dequantize_triton(weight, scale, dtype):
+    """Fused CUDA dequant of a 2D+ weight with a 2D+ block scale grid, or ``None`` if unsupported."""
+    fp4 = weight.dtype in (torch.int8, torch.uint8)
+    if not (_state["triton"] and weight.is_cuda and scale.device == weight.device
+            and (fp4 or weight.dtype in _FP8_WEIGHTS) and weight.dim() >= 2 and scale.dim() >= 2
+            and dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and scale.shape[:-2] in (weight.shape[:-2], ())):
+        return None
+    rows, cols = weight.shape[-2], weight.shape[-1] * (2 if fp4 else 1)
+    s_rows, s_cols = scale.shape[-2:]
+    block_r, block_c = rows // s_rows, cols // s_cols
+    if fp4 and block_c % 2:
+        return None
+    kernels = _triton_kernels()
+    if kernels is None:
+        return None
+    cdiv, fp4_kernel, fp8_kernel = kernels
+    w = weight.contiguous().view(torch.uint8)
+    s = scale.to(torch.float32).contiguous()
+    s_batch = s_rows * s_cols if scale.dim() > 2 else 0
+    out = torch.empty(*weight.shape[:-1], cols, dtype=dtype, device=weight.device)
+    n = w.numel()
+    if n == 0:
+        return out
+    kernel, lut = (fp4_kernel, _lut("fp4", w.device)) if fp4 else (fp8_kernel, _lut("fp8", w.device, weight.dtype))
+    try:
+        with torch.cuda.device(w.device):
+            kernel[(cdiv(n, 1024),)](w, s, lut, out, n, rows, w.shape[-1], block_r, block_c, s_cols, s_batch,
+                                     BLOCK=1024)
+    except Exception as e:
+        _state["triton"] = False
+        logger.warning(f"Triton dequant kernel failed ({e}); using the PyTorch dequant")
+        return None
+    return out
+
+
 def dequantize(weight: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
     """Block-scaled FP8 (or int8-packed FP4) weight -> dense ``dtype``.
 
     The block size comes from the scale grid: (rows / scale_rows, cols / scale_cols). Same
-    math as transformers' ``Fp8Dequantize`` so forward and backward agree.
+    math as transformers' ``Fp8Dequantize`` so forward and backward agree. On CUDA with
+    triton installed this is one fused kernel; otherwise a float32 PyTorch decode.
     """
-    if weight.dtype == torch.int8 or weight.dtype == torch.uint8:
-        lut = torch.tensor(_FP4_E2M1, dtype=torch.float32, device=weight.device)
+    fp4 = weight.dtype == torch.int8 or weight.dtype == torch.uint8
+    if scale.dim() >= 2 and weight.dim() >= 2:
+        rows, cols = weight.shape[-2], weight.shape[-1] * (2 if fp4 else 1)
+        s_rows, s_cols = scale.shape[-2:]
+        if rows % s_rows or cols % s_cols:
+            raise ValueError(f"weight {(*weight.shape[:-1], cols)} not divisible by scale grid {tuple(scale.shape)}")
+        out = _dequantize_triton(weight, scale, dtype)
+        if out is not None:
+            return out
+    if fp4:
         u8 = weight.contiguous().view(torch.uint8)
-        w = torch.stack([lut[(u8 & 0xF).long()], lut[((u8 >> 4) & 0xF).long()]], dim=-1)
+        w = F.embedding(u8.to(torch.int32), _lut("fp4_byte", weight.device))
         w = w.reshape(*weight.shape[:-1], 2 * weight.shape[-1])
     else:
-        w = weight.to(torch.float32)
+        # A fresh contiguous buffer: it is scaled in place below.
+        w = weight.to(torch.float32, memory_format=torch.contiguous_format, copy=True)
     rows, cols = w.shape[-2:]
     if scale.dim() < 2:
-        return (w * scale.to(torch.float32)).to(dtype)
+        s = scale.to(torch.float32)
+        return (w.mul_(s) if torch.broadcast_shapes(w.shape, s.shape) == w.shape else w * s).to(dtype)
     s_rows, s_cols = scale.shape[-2:]
-    if rows % s_rows or cols % s_cols:
-        raise ValueError(f"weight {tuple(w.shape)} not divisible by scale grid {tuple(scale.shape)}")
     s = scale.to(torch.float32)
-    q = w.reshape(-1, s_rows, rows // s_rows, s_cols, cols // s_cols)
-    out = q * s.reshape(-1, s_rows, s_cols)[:, :, None, :, None]
-    return out.reshape(w.shape).to(dtype)
+    q = w.view(-1, s_rows, rows // s_rows, s_cols, cols // s_cols)
+    q.mul_(s.reshape(-1, s_rows, s_cols)[:, :, None, :, None])
+    return w.to(dtype)
 
 
 class _FrozenQuantLinear(torch.autograd.Function):
@@ -107,36 +216,60 @@ class _FrozenQuantGrouped(torch.autograd.Function):
         return torch.einsum("...go,goi->...gi", grad_out, w), None, None, None, None
 
 
-def _grouped_dense(x, weight, scale, counts, transpose):
+class _ExpertSchedule:
+    """Where each hit expert's rows sit, chunked by ``_EXPERT_CHUNK``.
+
+    Built lazily, once per MoE layer call, and shared by every projection's forward and
+    backward. ``chunks`` is a list of ``(sel, offs, lo, hi, ranges)``: the chunk's expert ids,
+    their int32 cumulative row counts (for ``torch._grouped_mm``; CUDA only), the chunk's row
+    span, and each expert's ``(start, end)`` rows.
+    """
+
+    def __init__(self, counts, device):
+        self.counts, self.device, self._chunks = counts, device, None
+
+    @property
+    def chunks(self):
+        if self._chunks is None:
+            counts, chunk = self.counts, _EXPERT_CHUNK
+            starts = list(itertools.accumulate(counts, initial=0))
+            hit = [e for e, c in enumerate(counts) if c]
+            self._chunks = []
+            for i in range(0, len(hit), chunk):
+                idx = hit[i:i + chunk]
+                sel = torch.tensor(idx, device=self.device)
+                offs = None
+                if self.device.type == "cuda":
+                    cum = list(itertools.accumulate(counts[e] for e in idx))
+                    offs = torch.tensor(cum, dtype=torch.int32, device=self.device)
+                ranges = [(starts[e], starts[e] + counts[e]) for e in idx]
+                self._chunks.append((sel, offs, ranges[0][0], ranges[-1][1], ranges))
+        return self._chunks
+
+
+def _grouped_dense(x, weight, scale, counts, transpose, schedule=None):
     """Per-expert matmul over expert-sorted rows of ``x`` against dequantized expert weights.
 
     ``counts[e]`` rows belong to expert ``e``. ``transpose=True``: x_e @ W_e^T (forward);
     ``False``: x_e @ W_e (input gradient). Only experts with rows are dequantized, in chunks.
+    Pass ``schedule`` to reuse one ``_ExpertSchedule`` across projections.
     """
     rows = weight.shape[-2]
     cols = weight.shape[-1] * (2 if weight.dtype in (torch.int8, torch.uint8) else 1)
     out = x.new_empty(x.shape[0], rows if transpose else cols)
-    hit = [e for e, c in enumerate(counts) if c]
-    starts, pos = {}, 0
-    for e, c in enumerate(counts):
-        starts[e] = pos
-        pos += c
-    for i in range(0, len(hit), _EXPERT_CHUNK):
-        idx = hit[i:i + _EXPERT_CHUNK]
-        sel = torch.tensor(idx, device=weight.device)
+    if schedule is None:
+        schedule = _ExpertSchedule(counts, weight.device)
+    for sel, offs, lo, hi, ranges in schedule.chunks:
         w = dequantize(weight.index_select(0, sel), scale.index_select(0, sel), x.dtype)   # (c, rows, cols)
-        lo, hi = starts[idx[0]], starts[idx[-1]] + counts[idx[-1]]
-        if _state["grouped_mm"] and x.is_cuda and hasattr(torch, "_grouped_mm"):
+        if _state["grouped_mm"] and x.is_cuda and offs is not None and hasattr(torch, "_grouped_mm"):
             try:
-                offs = torch.tensor([counts[e] for e in idx], device=x.device).cumsum(0).to(torch.int32)
                 b = w.transpose(-2, -1) if transpose else w
                 out[lo:hi] = torch._grouped_mm(x[lo:hi].contiguous(), b, offs=offs)
                 continue
             except (RuntimeError, TypeError, NotImplementedError) as e:
                 _state["grouped_mm"] = False
                 logger.warning(f"torch._grouped_mm unavailable ({e}); using a per-expert loop")
-        for j, e in enumerate(idx):
-            a, b = starts[e], starts[e] + counts[e]
+        for j, (a, b) in enumerate(ranges):
             out[a:b] = x[a:b] @ (w[j].T if transpose else w[j])
     return out
 
@@ -145,21 +278,22 @@ class _FrozenQuantExperts(torch.autograd.Function):
     """Grouped expert projection on expert-sorted rows; dx = per-expert dy @ dequant(W_e)."""
 
     @staticmethod
-    def forward(ctx, x, weight, scale, counts, matmul):
+    def forward(ctx, x, weight, scale, schedule, matmul):
         ctx.save_for_backward(weight, scale)
-        ctx.counts = counts
+        ctx.schedule = schedule
         with torch.no_grad():
             return matmul(x)
 
     @staticmethod
     def backward(ctx, grad_out):
         weight, scale = ctx.saved_tensors
-        return _grouped_dense(grad_out.contiguous(), weight, scale, ctx.counts, transpose=False), None, None, None, None
+        sched = ctx.schedule
+        return _grouped_dense(grad_out.contiguous(), weight, scale, sched.counts, False, sched), None, None, None, None
 
 
-def _expert_matmul(module, weight, scale, counts, counts_t):
+def _expert_matmul(module, weight, scale, schedule, counts_t):
     """Forward matmul for one expert projection: the fused FP8/FP4 kernel on GPU, else dequant."""
-    dense = lambda x: _grouped_dense(x, weight, scale, counts, transpose=True)  # noqa: E731
+    dense = lambda x: _grouped_dense(x, weight, scale, schedule.counts, True, schedule)  # noqa: E731
     if not (_state["kernel"] and weight.is_cuda):
         return dense
     if torch.cuda.get_device_capability(weight.device)[0] >= 10:
@@ -193,21 +327,22 @@ def _grouped_experts_forward(module, hidden_states, top_k_index, top_k_weights):
     top_k = top_k_index.size(-1)
     expert_ids, perm = torch.sort(top_k_index.reshape(-1), stable=True)
     counts_t = torch.bincount(expert_ids, minlength=module.num_experts)
-    counts = counts_t.tolist()
-    x = hidden_states[perm // top_k]
+    sched = _ExpertSchedule(counts_t.tolist(), hidden_states.device)
+    token_idx = perm // top_k
+    x = hidden_states[token_idx]
 
     if module.has_gate:
         w_up, s_up = module.gate_up_proj.detach(), module.gate_up_proj_scale_inv.detach()
     else:
         w_up, s_up = module.up_proj.detach(), module.up_proj_scale_inv.detach()
-    h = _FrozenQuantExperts.apply(x, w_up, s_up, counts, _expert_matmul(module, w_up, s_up, counts, counts_t))
+    h = _FrozenQuantExperts.apply(x, w_up, s_up, sched, _expert_matmul(module, w_up, s_up, sched, counts_t))
     h = module._apply_gate(h) if module.has_gate else module.act_fn(h)
     w_dn, s_dn = module.down_proj.detach(), module.down_proj_scale_inv.detach()
-    y = _FrozenQuantExperts.apply(h, w_dn, s_dn, counts, _expert_matmul(module, w_dn, s_dn, counts, counts_t))
+    y = _FrozenQuantExperts.apply(h, w_dn, s_dn, sched, _expert_matmul(module, w_dn, s_dn, sched, counts_t))
 
     y = y.float() * top_k_weights.reshape(-1)[perm].float().unsqueeze(-1)
-    out = torch.zeros(num_tokens * top_k, hidden, dtype=y.dtype, device=y.device).index_copy(0, perm, y)
-    return out.view(num_tokens, top_k, hidden).sum(dim=1).to(hidden_states.dtype)
+    out = torch.zeros(num_tokens, hidden, dtype=y.dtype, device=y.device).index_add(0, token_idx, y)
+    return out.to(hidden_states.dtype)
 
 
 def _wrap_linear(module):
