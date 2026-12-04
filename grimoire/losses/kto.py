@@ -2,6 +2,7 @@ import torch
 import torch.nn.functional as F
 
 from ..data.kto import KTOCollator
+from .dpo import _find_adapter_model
 from .utils import (
     DEFAULT_FUSED_CHUNK_SIZE,
     _disable_grad_checkpointing,
@@ -73,8 +74,8 @@ class KTOLoss:
             with torch.no_grad():
                 if self.ref_model is not None:
                     ref_logps = self._avg_logps(self.ref_model, input_ids, attention_mask, labels)
-                elif hasattr(model, "disable_adapter"):
-                    with _disable_grad_checkpointing(model), model.disable_adapter():
+                elif (peft_model := _find_adapter_model(model)) is not None:
+                    with _disable_grad_checkpointing(peft_model), peft_model.disable_adapter():
                         ref_logps = self._avg_logps(model, input_ids, attention_mask, labels)
                 else:
                     raise ValueError("KTOLoss requires either a ref_model, cached ref log probs in the batch, or a PEFT model with disable_adapter()")
@@ -113,14 +114,20 @@ class KTOLoss:
         desirable_rewards = rewards[desirable_mask] if desirable_mask.any() else torch.zeros(1, device=device)
         undesirable_rewards = rewards[undesirable_mask] if undesirable_mask.any() else torch.zeros(1, device=device)
 
+        # One GPU->CPU sync for all metrics instead of one per .item()
+        chosen_r, rejected_r, margin, n_correct, kl = torch.stack([
+            desirable_rewards.mean(),
+            undesirable_rewards.mean(),
+            desirable_rewards.mean() - undesirable_rewards.mean(),
+            (desirable_rewards > 0).float().sum() + (undesirable_rewards < 0).float().sum(),
+            kl_ref,
+        ]).tolist()
         metrics = {
-            "chosen_rewards": desirable_rewards.mean().item(),
-            "rejected_rewards": undesirable_rewards.mean().item(),
-            "reward_margin": (desirable_rewards.mean() - undesirable_rewards.mean()).item(),
-            "reward_accuracy": (
-                (desirable_rewards > 0).float().sum() + (undesirable_rewards < 0).float().sum()
-            ).item() / max(len(rewards), 1),
-            "kl_ref": kl_ref.item(),
+            "chosen_rewards": chosen_r,
+            "rejected_rewards": rejected_r,
+            "reward_margin": margin,
+            "reward_accuracy": n_correct / max(len(rewards), 1),
+            "kl_ref": kl,
         }
 
         return loss, metrics

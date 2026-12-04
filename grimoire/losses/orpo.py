@@ -1,3 +1,4 @@
+import torch
 import torch.nn.functional as F
 
 from ..data.preference import PreferenceCollator
@@ -73,15 +74,26 @@ class ORPOLoss:
 
         total_loss = chosen_nll + or_loss
 
-        metrics = {
-            "nll_loss": chosen_nll.detach().item(),
-            "or_loss": or_loss.detach().item(),
-            "chosen_rewards": (self.beta * chosen_logps.detach()).mean().item(),
-            "rejected_rewards": (self.beta * rejected_logps.detach()).mean().item(),
-            "log_odds_ratio": log_odds.detach().mean().item(),
-            "reward_margin": (self.beta * (chosen_logps - rejected_logps).detach()).mean().item(),
-            "reward_accuracy": (chosen_logps > rejected_logps).float().mean().item(),
-        }
+        # One GPU->CPU sync for all metrics instead of one per .item()
+        metric_keys = (
+            "nll_loss",
+            "or_loss",
+            "chosen_rewards",
+            "rejected_rewards",
+            "log_odds_ratio",
+            "reward_margin",
+            "reward_accuracy",
+        )
+        metric_vals = torch.stack([
+            chosen_nll.detach(),
+            or_loss.detach(),
+            (self.beta * chosen_logps.detach()).mean(),
+            (self.beta * rejected_logps.detach()).mean(),
+            log_odds.detach().mean(),
+            (self.beta * (chosen_logps - rejected_logps).detach()).mean(),
+            (chosen_logps > rejected_logps).float().mean(),
+        ]).tolist()
+        metrics = dict(zip(metric_keys, metric_vals))
 
         return total_loss, metrics
 

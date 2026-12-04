@@ -1,3 +1,4 @@
+import torch
 import torch.nn.functional as F
 
 from ..data.preference import PreferenceCollator
@@ -81,15 +82,26 @@ class CPOLoss:
         chosen_rewards = (self.beta * chosen_logps).detach()
         rejected_rewards = (self.beta * rejected_logps).detach()
 
-        metrics = {
-            "nll_loss": nll_loss.detach().item(),
-            "preference_loss": preference_loss.detach().item(),
-            "chosen_rewards": chosen_rewards.mean().item(),
-            "rejected_rewards": rejected_rewards.mean().item(),
-            "reward_margin": (chosen_rewards - rejected_rewards).mean().item(),
-            "reward_accuracy": (chosen_logps > rejected_logps).float().mean().item(),
-            "logps_diff": logits_diff.detach().mean().item(),
-        }
+        # One GPU->CPU sync for all metrics instead of one per .item()
+        metric_keys = (
+            "nll_loss",
+            "preference_loss",
+            "chosen_rewards",
+            "rejected_rewards",
+            "reward_margin",
+            "reward_accuracy",
+            "logps_diff",
+        )
+        metric_vals = torch.stack([
+            nll_loss.detach(),
+            preference_loss.detach(),
+            chosen_rewards.mean(),
+            rejected_rewards.mean(),
+            (chosen_rewards - rejected_rewards).mean(),
+            (chosen_logps > rejected_logps).float().mean(),
+            logits_diff.detach().mean(),
+        ]).tolist()
+        metrics = dict(zip(metric_keys, metric_vals))
 
         return loss, metrics
 

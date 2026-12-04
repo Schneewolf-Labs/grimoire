@@ -2047,3 +2047,72 @@ class TestGRPOGenerationCache:
         method._pad_token_id = 0
         method.rollout(model, _make_grpo_batch())
         assert model.last_generate_use_cache is True
+
+
+class _DDPStyleWrapper(nn.Module):
+    """Mimics DDP: the PEFT model is reachable only through ``.module``."""
+
+    def __init__(self, module):
+        super().__init__()
+        self.module = module
+
+    def forward(self, *args, **kwargs):
+        return self.module(*args, **kwargs)
+
+
+class TestDisableAdapterThroughWrapper:
+    @pytest.mark.parametrize("loss_cls,make_batch", [
+        (DPOLoss, _make_preference_batch),
+        (IPOLoss, _make_preference_batch),
+        (KTOLoss, _make_kto_batch),
+    ], ids=["dpo", "ipo", "kto"])
+    def test_finds_disable_adapter_via_module(self, loss_cls, make_batch):
+        torch.manual_seed(0)
+        inner = PeftSimpleModel()
+        wrapped = _DDPStyleWrapper(inner)
+        assert not hasattr(wrapped, "disable_adapter")
+        batch = make_batch()
+
+        calls = []
+        orig = inner.disable_adapter
+
+        @contextmanager
+        def tracking_disable_adapter():
+            calls.append(True)
+            with orig():
+                yield
+
+        inner.disable_adapter = tracking_disable_adapter
+
+        loss_fn = loss_cls(ref_model=None, beta=0.1)
+        loss_wrapped, metrics_wrapped = loss_fn(wrapped, {k: v.clone() for k, v in batch.items()})
+        assert calls, "disable_adapter() on the inner model was not used"
+        assert inner._adapter_enabled is True
+
+        loss_direct, metrics_direct = loss_fn(inner, {k: v.clone() for k, v in batch.items()})
+        torch.testing.assert_close(loss_wrapped, loss_direct)
+        assert metrics_wrapped == pytest.approx(metrics_direct)
+
+    def test_no_adapter_anywhere_still_raises(self):
+        loss_fn = DPOLoss(ref_model=None)
+        with pytest.raises(ValueError):
+            loss_fn(_DDPStyleWrapper(SimpleModel()), _make_preference_batch())
+
+
+class TestMetricsArePythonFloats:
+    @pytest.mark.parametrize("name", ["orpo", "dpo", "simpo", "cpo", "ipo", "kto", "reward"])
+    def test_metrics_are_floats(self, name):
+        torch.manual_seed(0)
+        if name == "reward":
+            model, loss_fn, batch = SimpleRewardModel(), RewardModelLoss(), _make_preference_batch()
+        elif name == "kto":
+            model, loss_fn, batch = SimpleModel(), KTOLoss(ref_model=SimpleModel().eval()), _make_kto_batch()
+        else:
+            cls = {"orpo": ORPOLoss, "dpo": DPOLoss, "simpo": SimPOLoss, "cpo": CPOLoss, "ipo": IPOLoss}[name]
+            kwargs = {"ref_model": SimpleModel().eval()} if name in ("dpo", "ipo") else {}
+            model, loss_fn, batch = SimpleModel(), cls(**kwargs), _make_preference_batch()
+
+        _, metrics = loss_fn(model, batch, training=True)
+        assert metrics
+        for k, v in metrics.items():
+            assert type(v) is float, (k, type(v))

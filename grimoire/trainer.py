@@ -23,16 +23,26 @@ def _newton_schulz_5(G, steps=5):
     """
     assert G.ndim >= 2
     a, b, c = (3.4445, -4.7750, 2.0315)
-    X = G / (G.norm() + 1e-7)
-    if G.size(-2) > G.size(-1):
+    # bf16 on CUDA: NS is robust to low precision and bf16 matmuls are several
+    # times faster than fp32. CPU (and GPUs without bf16) keep fp32 math.
+    use_bf16 = G.is_cuda and torch.cuda.is_bf16_supported()
+    X = G.bfloat16() if use_bf16 else G
+    X = X / (X.norm() + 1e-7)
+    tall = G.size(-2) > G.size(-1)
+    if tall:
         X = X.transpose(-1, -2)
     for _ in range(steps):
-        A = X @ X.transpose(-1, -2)
-        B = b * A + c * A @ A
-        X = a * X + B @ X
-    if G.size(-2) > G.size(-1):
+        if X.ndim == 2:
+            A = X @ X.T
+            B = torch.addmm(A, A, A, beta=b, alpha=c)
+            X = torch.addmm(X, B, X, beta=a, alpha=1.0)
+        else:
+            A = X @ X.transpose(-1, -2)
+            B = b * A + c * A @ A
+            X = a * X + B @ X
+    if tall:
         X = X.transpose(-1, -2)
-    return X
+    return X.to(G.dtype)
 
 
 class Muon(torch.optim.Optimizer):
@@ -251,7 +261,8 @@ class Adafactor(torch.optim.Optimizer):
 
     @staticmethod
     def _rms_scale(param):
-        return max(1.0, param.norm(2) / (param.numel() ** 0.5))
+        # Tensor result (no host sync); applied via tensor math in step()
+        return (param.norm(2) / (param.numel() ** 0.5)).clamp(min=1.0)
 
     @staticmethod
     def _relative_lr(warmup_init, step):
@@ -308,21 +319,19 @@ class Adafactor(torch.optim.Optimizer):
                     lr = lr * self._relative_lr(
                         group["warmup_init"], state["step"]
                     )
-                if group["scale_parameter"]:
-                    lr = lr * self._rms_scale(p)
+                # Kept as a 0-d tensor (not folded into the float lr) so the
+                # step never syncs GPU->CPU
+                rms_scale = self._rms_scale(p) if group["scale_parameter"] else None
 
                 # Second moment decay
                 rho = min(self._decay_rate(state["step"], decay_rate), 1.0 - eps2)
 
+                grad_sq = grad.square()
                 if factored:
                     v_r = state["exp_avg_sq_row"]
                     v_c = state["exp_avg_sq_col"]
-                    v_r.mul_(rho).add_(
-                        grad.pow(2).mean(dim=-1), alpha=1.0 - rho
-                    )
-                    v_c.mul_(rho).add_(
-                        grad.pow(2).mean(dim=-2), alpha=1.0 - rho
-                    )
+                    v_r.mul_(rho).add_(grad_sq.mean(dim=-1), alpha=1.0 - rho)
+                    v_c.mul_(rho).add_(grad_sq.mean(dim=-2), alpha=1.0 - rho)
                     # Reconstruct: v ≈ (v_r / mean(v_r)) ⊗ v_c
                     r_factor = (
                         v_r / v_r.mean(dim=-1, keepdim=True).clamp(min=eps1)
@@ -331,24 +340,30 @@ class Adafactor(torch.optim.Optimizer):
                     update = grad * (r_factor * c_factor).rsqrt()
                 else:
                     v = state["exp_avg_sq"]
-                    v.mul_(rho).add_(grad.pow(2), alpha=1.0 - rho)
+                    v.mul_(rho).add_(grad_sq, alpha=1.0 - rho)
                     update = grad * v.clamp(min=eps1).rsqrt()
 
-                # RMS clipping
-                update_rms = self._rms(update)
-                if update_rms > 0:
-                    update.div_(max(1.0, update_rms / clip_threshold))
+                del grad_sq
+                # RMS clipping: divide by max(1, rms / threshold) on-device.
+                # A zero update clamps to 1.0 (no-op) — no host sync needed.
+                update.div_((self._rms(update) / clip_threshold).clamp_(min=1.0))
 
                 # Optional momentum
                 if beta1 is not None:
                     state["exp_avg"].mul_(beta1).add_(update, alpha=1.0 - beta1)
                     update = state["exp_avg"]
 
-                # Weight decay (decoupled)
-                if weight_decay > 0:
-                    p.add_(p, alpha=-weight_decay * lr)
-
-                p.add_(update, alpha=-lr)
+                if rms_scale is None:
+                    # Weight decay (decoupled)
+                    if weight_decay > 0:
+                        p.add_(p, alpha=-weight_decay * lr)
+                    p.add_(update, alpha=-lr)
+                else:
+                    # Tensor-valued lr: never pass it as alpha= (would sync).
+                    # Out-of-place mul so exp_avg (momentum) isn't mutated.
+                    if weight_decay > 0:
+                        p.mul_(1.0 - weight_decay * lr * rms_scale)
+                    p.sub_(update * (lr * rms_scale))
 
         return loss
 
@@ -456,7 +471,9 @@ class GrimoireTrainer:
 
         # torch.compile for fused CUDA kernels (PyTorch 2.0+)
         if config.torch_compile:
-            model = torch.compile(model)
+            # dynamic=True: batch sequence lengths vary step to step; avoid
+            # recompiling for every new shape
+            model = torch.compile(model, dynamic=True)
 
         # Initialize accelerator
         tracker_kwargs = {}
@@ -660,7 +677,8 @@ class GrimoireTrainer:
                 if self.accelerator.sync_gradients:
                     self.global_step += 1
                     steps_in_epoch += 1
-                    running_loss += loss.detach().item()
+                    step_loss = loss.detach().item()
+                    running_loss += step_loss
 
                     # Update progress bar
                     avg_loss = running_loss / steps_in_epoch
@@ -668,7 +686,7 @@ class GrimoireTrainer:
                     progress_bar.update(1)
                     progress_bar.set_postfix(loss=f"{avg_loss:.4f}", lr=f"{lr:.2e}")
 
-                    self._fire("on_step_end", step=self.global_step, loss=loss.item(), metrics=metrics)
+                    self._fire("on_step_end", step=self.global_step, loss=step_loss, metrics=metrics)
 
                     # Logging
                     if self.global_step % config.logging_steps == 0:
@@ -751,9 +769,12 @@ class GrimoireTrainer:
         # with torch.no_grad() on quantized models (bitsandbytes 4-bit),
         # causing CUDA illegal memory access.  TRL does the same thing via
         # its disable_gradient_checkpointing context manager.
-        grad_ckpt_was_enabled = getattr(self.model, "is_gradient_checkpointing", False)
+        # Unwrap first: under DDP the outer wrapper doesn't expose
+        # is_gradient_checkpointing, so checkpointing would stay on.
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        grad_ckpt_was_enabled = getattr(unwrapped, "is_gradient_checkpointing", False)
         if grad_ckpt_was_enabled:
-            self.model.gradient_checkpointing_disable()
+            unwrapped.gradient_checkpointing_disable()
 
         self.model.eval()
         total_loss = 0.0
@@ -788,8 +809,8 @@ class GrimoireTrainer:
                 keys = sorted(metrics.keys())
                 vals = torch.tensor([metrics[k] for k in keys], device=self.accelerator.device)
                 vals = self.accelerator.reduce(vals, reduction="mean")
-                for k, v in zip(keys, vals):
-                    total_metrics[k] = total_metrics.get(k, 0.0) + v.item() * batch_samples
+                for k, v in zip(keys, vals.tolist()):
+                    total_metrics[k] = total_metrics.get(k, 0.0) + v * batch_samples
             num_batches += 1
             eval_iter.set_postfix(loss=f"{total_loss / max(total_samples, 1):.4f}")
 
@@ -809,7 +830,7 @@ class GrimoireTrainer:
 
         # Restore gradient checkpointing and training mode
         if grad_ckpt_was_enabled:
-            self.model.gradient_checkpointing_enable(
+            unwrapped.gradient_checkpointing_enable(
                 gradient_checkpointing_kwargs={"use_reentrant": False}
             )
         self.model.train()

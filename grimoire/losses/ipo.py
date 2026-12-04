@@ -1,6 +1,7 @@
 import torch
 
 from ..data.preference import PreferenceCollator
+from .dpo import _find_adapter_model
 from .utils import (
     DEFAULT_FUSED_CHUNK_SIZE,
     _disable_grad_checkpointing,
@@ -66,8 +67,8 @@ class IPOLoss:
             with torch.no_grad():
                 if self.ref_model is not None:
                     ref_logps = self._avg_logps(self.ref_model, input_ids, attention_mask, labels)
-                elif hasattr(model, "disable_adapter"):
-                    with _disable_grad_checkpointing(model), model.disable_adapter():
+                elif (peft_model := _find_adapter_model(model)) is not None:
+                    with _disable_grad_checkpointing(peft_model), peft_model.disable_adapter():
                         ref_logps = self._avg_logps(model, input_ids, attention_mask, labels)
                 else:
                     raise ValueError("IPOLoss requires either a ref_model, cached ref log probs in the batch, or a PEFT model with disable_adapter()")
@@ -90,13 +91,16 @@ class IPOLoss:
         chosen_rewards = self.beta * (chosen_logps - ref_chosen_logps).detach()
         rejected_rewards = self.beta * (rejected_logps - ref_rejected_logps).detach()
 
-        metrics = {
-            "chosen_rewards": chosen_rewards.mean().item(),
-            "rejected_rewards": rejected_rewards.mean().item(),
-            "reward_margin": (chosen_rewards - rejected_rewards).mean().item(),
-            "reward_accuracy": (chosen_rewards > rejected_rewards).float().mean().item(),
-            "log_odds_ratio": logits_diff.detach().mean().item(),
-        }
+        # One GPU->CPU sync for all metrics instead of one per .item()
+        metric_keys = ("chosen_rewards", "rejected_rewards", "reward_margin", "reward_accuracy", "log_odds_ratio")
+        metric_vals = torch.stack([
+            chosen_rewards.mean(),
+            rejected_rewards.mean(),
+            (chosen_rewards - rejected_rewards).mean(),
+            (chosen_rewards > rejected_rewards).float().mean(),
+            logits_diff.detach().mean(),
+        ]).tolist()
+        metrics = dict(zip(metric_keys, metric_vals))
 
         return loss, metrics
 
