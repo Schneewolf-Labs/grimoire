@@ -9,7 +9,11 @@ import torch
 import torch.nn as nn
 from grimoire.losses.sft import SFTLoss
 from grimoire.losses.orpo import ORPOLoss
-from grimoire.losses.utils import pad_dim1 as _pad_dim1, _disable_grad_checkpointing
+from grimoire.losses.utils import (
+    _disable_grad_checkpointing,
+    _log1mexp,
+    pad_dim1 as _pad_dim1,
+)
 from grimoire.losses.dpo import DPOLoss
 from grimoire.losses.simpo import SimPOLoss
 from grimoire.losses.kto import KTOLoss
@@ -235,6 +239,74 @@ class TestORPOLoss:
         loss, metrics = loss_fn(model, batch, training=True)
         assert loss.dim() == 0
         assert not torch.isnan(loss)
+
+    def test_bf16_high_confidence_completion_no_nan_grad(self):
+        """Regression test: bf16 near-zero logps must not produce NaN gradients."""
+        model = SimpleModel(vocab_size=32, hidden_size=16).to(torch.bfloat16)
+        # Bias logits strongly toward token 5 so chosen_logps sits near 0 in bf16
+        with torch.no_grad():
+            model.head.weight.zero_()
+            model.head.bias.fill_(-10.0)
+            model.head.bias[5] = 10.0
+
+        loss_fn = ORPOLoss(beta=0.1, fused=False)
+        loss_fn._pad_token_id = 0
+
+        batch = {
+            "chosen_input_ids": torch.full((1, 6), 5, dtype=torch.long),
+            "chosen_attention_mask": torch.ones(1, 6, dtype=torch.long),
+            "chosen_labels": torch.tensor([[-100, -100, 5, 5, 5, 5]], dtype=torch.long),
+            "rejected_input_ids": torch.full((1, 6), 3, dtype=torch.long),
+            "rejected_attention_mask": torch.ones(1, 6, dtype=torch.long),
+            "rejected_labels": torch.tensor([[-100, -100, 3, 3, 3, 3]], dtype=torch.long),
+        }
+
+        loss, _ = loss_fn(model, batch, training=True)
+        assert torch.isfinite(loss)
+        loss.backward()
+        for name, param in model.named_parameters():
+            assert param.grad is not None, f"missing grad for {name}"
+            assert torch.isfinite(param.grad).all(), f"non-finite grad in {name}"
+
+
+class TestLog1mexp:
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+    def test_numerical_accuracy_and_gradients(self, dtype):
+        vals = [-100.0, -10.0, -1.0, -0.7, -0.69314718, -0.5, -0.1, -0.01, -1e-3, -1e-4]
+        x = torch.tensor(vals, dtype=dtype, requires_grad=True)
+        y = _log1mexp(x)
+        assert y.dtype == dtype
+        assert torch.isfinite(y).all()
+
+        x64 = torch.tensor(vals, dtype=torch.float64)
+        expected = torch.log(-torch.expm1(x64)).to(dtype)
+        torch.testing.assert_close(y, expected, rtol=1e-5, atol=1e-5)
+
+        y.sum().backward()
+        assert torch.isfinite(x.grad).all()
+        expected_grad = (-torch.exp(x64) / (-torch.expm1(x64))).to(dtype)
+        torch.testing.assert_close(x.grad, expected_grad, rtol=1e-4, atol=1e-4)
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    def test_near_zero_no_nan_grad(self, dtype):
+        """Regression test: inactive torch.where branch must not inject NaN grads."""
+        vals = [-10.0, -1.0, -0.5, -0.01, -0.003, -0.001, -1e-4]
+        x = torch.tensor(vals, dtype=dtype, requires_grad=True)
+        y = _log1mexp(x)
+        assert torch.isfinite(y).all()
+        y.sum().backward()
+        assert x.grad is not None
+        assert torch.isfinite(x.grad).all()
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    def test_zero_boundary_stays_finite(self, dtype):
+        """Clamping at x=0 prevents -inf output and NaN gradient."""
+        x = torch.tensor([0.0], dtype=dtype, requires_grad=True)
+        y = _log1mexp(x)
+        assert torch.isfinite(y).all()
+        y.sum().backward()
+        assert x.grad is not None
+        assert torch.isfinite(x.grad).all()
 
 
 class TestPadDim1:
