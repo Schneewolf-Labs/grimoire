@@ -76,12 +76,22 @@ def _log1mexp(x):
     - x < -ln(2): log1p(-exp(x))   — exp(x) < 0.5, so 1-exp(x) > 0.5
     - x >= -ln(2): log(-expm1(x))  — expm1 is accurate near 0
 
+    Computes in float32 (preserving float64) and masks each branch's input
+    with a double ``torch.where`` so the inactive branch never evaluates
+    ``log(0)`` (e.g. when bf16 ``exp(x)`` rounds to ``1.0`` near 0), which
+    otherwise propagates ``0 * inf = NaN`` gradients through autograd.
+
     Matches the approach used by TRL and recommended by Machler (2012).
     """
+    work_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+    x_f = x.to(work_dtype).clamp(max=-1e-7)
+    mask = x_f < _LN2
+    safe_lo = torch.where(mask, x_f, torch.full_like(x_f, -1.0))
+    safe_hi = torch.where(mask, torch.full_like(x_f, -0.5), x_f)
     return torch.where(
-        x < _LN2,
-        torch.log1p(-torch.exp(x)),
-        torch.log(-torch.expm1(x)),
+        mask,
+        torch.log1p(-torch.exp(safe_lo)),
+        torch.log(-torch.expm1(safe_hi)),
     )
 
 
