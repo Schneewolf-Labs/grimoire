@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-25
+
+### Added
+- **PyTorch FSDP lifecycle support.** `GrimoireTrainer` now prepares the model via `accelerator.prepare(model)` before constructing the optimizer under `DistributedType.FSDP` so optimizer state binds to sharded parameters, performs collective state-dict gathering in `save_model()` across all ranks while restoring initial `bfloat16`/`float16` parameter dtypes on rank 0 (preventing 2× `float32` checkpoint bloat under mixed precision), and uses `embedding.num_embeddings` in `_validate_token_ids()` for 1-D flat sharded embeddings (#59).
+- **Selective module freezing (`TrainingConfig.freeze_modules`).** Accepts a list of parameter/module name patterns to freeze prior to DDP/FSDP wrapping (e.g., embeddings, `lm_head`, or vision towers during full fine-tuning) and logs frozen vs. trainable parameter counts (#59).
+- **Adafactor config wiring.** Exposes `adafactor_decay_rate`, `adafactor_beta1`, `adafactor_clip_threshold`, `adafactor_relative_step`, `adafactor_scale_parameter`, and `adafactor_warmup_init` on `TrainingConfig` and forwards them into `Adafactor` (#59).
+
+### Fixed
+- **`Adafactor` BF16 NaNs on zero gradient rows/columns and unrouted MoE experts.** Keeps factored optimizer state and second-moment math in `float32`, adds `eps1` to `grad_sq` per Shazeer & Stern (2018), and applies clamped `rsqrt()` separately to row and column factors so zero rows/columns or unrouted experts cannot trigger `0 * inf = NaN` (#59).
+- **Empty FSDP shard and optimizer group guards.** Skips empty parameter shards (`p.numel() == 0`) in `Adafactor.step()` and `Muon.step()`, omits empty decay/no-decay parameter groups in `_create_optimizer()`, and avoids `fused=True` on CPU tensors (#59).
+
 ## [2.2.0] - 2026-12-24
 
 ### Added
