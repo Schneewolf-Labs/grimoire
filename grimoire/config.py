@@ -25,9 +25,19 @@ class TrainingConfig:
     gradient_checkpointing: bool = True
     torch_compile: bool = False  # Wrap model with torch.compile for fused kernels
     optimizer: str = "adamw"  # "adamw", "adamw_8bit", "adafactor", "muon", "sgd"
+    adafactor_relative_step: bool = False
+    adafactor_scale_parameter: bool = False
+    adafactor_warmup_init: bool = False
+    adafactor_decay_rate: float = -0.8
+    adafactor_beta1: Optional[float] = None
+    adafactor_clip_threshold: float = 1.0
     lr_scheduler: str = "cosine"  # "linear", "cosine", "constant", "constant_with_warmup"
     disable_dropout: bool = False
     use_liger: bool = False  # Patch model with Liger Kernel fused ops (RMSNorm, RoPE, SwiGLU)
+    # Optional list of parameter-name patterns to freeze before training.
+    # Patterns containing glob metacharacters (*, ?, [) use fnmatch; otherwise
+    # substring matching is used against named_parameters().
+    freeze_modules: Optional[List[str]] = None
     # QLoRA: which non-quantized params of a 4-bit/8-bit model to upcast to fp32
     # before LoRA. "norms" upcasts only 1-D params (RMSNorm/LayerNorm weights,
     # biases); embeddings and lm_head keep their loaded half precision — several

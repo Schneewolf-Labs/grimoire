@@ -1,3 +1,4 @@
+import fnmatch
 import gc
 import os
 import math
@@ -9,7 +10,7 @@ import torch
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 from accelerate import Accelerator
-from accelerate.utils import set_seed
+from accelerate.utils import DistributedType, set_seed
 from .config import TrainingConfig
 from .data.common import LengthGroupedSampler
 from .attention import enable_chunked_attention
@@ -91,7 +92,7 @@ class Muon(torch.optim.Optimizer):
             ns_steps = group["ns_steps"]
 
             for p in group["params"]:
-                if p.grad is None:
+                if p.grad is None or p.numel() == 0 or p.grad.numel() == 0:
                     continue
                 g = p.grad
 
@@ -254,7 +255,9 @@ class Adafactor(torch.optim.Optimizer):
 
     @staticmethod
     def _rms(tensor):
-        return tensor.norm(2) / (tensor.numel() ** 0.5)
+        if tensor.numel() == 0:
+            return tensor.new_zeros((), dtype=torch.float32)
+        return tensor.float().norm(2) / (tensor.numel() ** 0.5)
 
     @staticmethod
     def _decay_rate(step, decay_rate):
@@ -263,7 +266,7 @@ class Adafactor(torch.optim.Optimizer):
     @staticmethod
     def _rms_scale(param):
         # Tensor result (no host sync); applied via tensor math in step()
-        return (param.norm(2) / (param.numel() ** 0.5)).clamp(min=1.0)
+        return (param.float().norm(2) / (param.numel() ** 0.5)).clamp(min=1.0)
 
     @staticmethod
     def _relative_lr(warmup_init, step):
@@ -286,7 +289,7 @@ class Adafactor(torch.optim.Optimizer):
             weight_decay = group["weight_decay"]
 
             for p in group["params"]:
-                if p.grad is None:
+                if p.grad is None or p.numel() == 0 or p.grad.numel() == 0:
                     continue
 
                 grad = p.grad
@@ -296,21 +299,28 @@ class Adafactor(torch.optim.Optimizer):
                 state = self.state[p]
                 factored = grad.dim() >= 2
 
+                # Keep optimizer state in fp32 so small eps1 (1e-30) and squared
+                # gradients never underflow to zero in bf16/fp16 (which would
+                # produce 0 * inf = NaN on zero rows/cols or unrouted MoE experts).
                 if len(state) == 0:
                     state["step"] = 0
                     if factored:
                         state["exp_avg_sq_row"] = torch.zeros(
-                            grad.shape[:-1], dtype=grad.dtype, device=grad.device
+                            grad.shape[:-1], dtype=torch.float32, device=grad.device
                         )
                         state["exp_avg_sq_col"] = torch.zeros(
                             grad.shape[:-2] + grad.shape[-1:],
-                            dtype=grad.dtype,
+                            dtype=torch.float32,
                             device=grad.device,
                         )
                     else:
-                        state["exp_avg_sq"] = torch.zeros_like(grad)
+                        state["exp_avg_sq"] = torch.zeros(
+                            grad.shape, dtype=torch.float32, device=grad.device
+                        )
                     if beta1 is not None:
-                        state["exp_avg"] = torch.zeros_like(grad)
+                        state["exp_avg"] = torch.zeros(
+                            grad.shape, dtype=torch.float32, device=grad.device
+                        )
 
                 state["step"] += 1
 
@@ -327,24 +337,31 @@ class Adafactor(torch.optim.Optimizer):
                 # Second moment decay
                 rho = min(self._decay_rate(state["step"], decay_rate), 1.0 - eps2)
 
-                grad_sq = grad.square()
+                grad_fp32 = grad.float()
+                # Add eps1 per Shazeer & Stern (2018) so zero rows/cols and
+                # all-zero gradients (e.g. unrouted MoE experts) stay finite.
+                grad_sq = grad_fp32.square().add_(eps1)
                 if factored:
                     v_r = state["exp_avg_sq_row"]
                     v_c = state["exp_avg_sq_col"]
                     v_r.mul_(rho).add_(grad_sq.mean(dim=-1), alpha=1.0 - rho)
                     v_c.mul_(rho).add_(grad_sq.mean(dim=-2), alpha=1.0 - rho)
-                    # Reconstruct: v ≈ (v_r / mean(v_r)) ⊗ v_c
+                    # Reconstruct rsqrt separately so r_factor * c_factor cannot
+                    # underflow to 0 before rsqrt() (0 * inf = NaN).
                     r_factor = (
-                        v_r / v_r.mean(dim=-1, keepdim=True).clamp(min=eps1)
-                    ).unsqueeze(-1)
-                    c_factor = v_c.unsqueeze(-2)
-                    update = grad * (r_factor * c_factor).rsqrt()
+                        (v_r / v_r.mean(dim=-1, keepdim=True).clamp(min=eps1))
+                        .clamp(min=eps1)
+                        .rsqrt()
+                        .unsqueeze(-1)
+                    )
+                    c_factor = v_c.clamp(min=eps1).rsqrt().unsqueeze(-2)
+                    update = grad_fp32 * r_factor * c_factor
                 else:
                     v = state["exp_avg_sq"]
                     v.mul_(rho).add_(grad_sq, alpha=1.0 - rho)
-                    update = grad * v.clamp(min=eps1).rsqrt()
+                    update = grad_fp32 * v.clamp(min=eps1).rsqrt()
 
-                del grad_sq
+                del grad_sq, grad_fp32
                 # RMS clipping: divide by max(1, rms / threshold) on-device.
                 # A zero update clamps to 1.0 (no-op) — no host sync needed.
                 update.div_((self._rms(update) / clip_threshold).clamp_(min=1.0))
@@ -358,13 +375,13 @@ class Adafactor(torch.optim.Optimizer):
                     # Weight decay (decoupled)
                     if weight_decay > 0:
                         p.add_(p, alpha=-weight_decay * lr)
-                    p.add_(update, alpha=-lr)
+                    p.add_(update.to(p.dtype), alpha=-lr)
                 else:
                     # Tensor-valued lr: never pass it as alpha= (would sync).
                     # Out-of-place mul so exp_avg (momentum) isn't mutated.
                     if weight_decay > 0:
-                        p.mul_(1.0 - weight_decay * lr * rms_scale)
-                    p.sub_(update * (lr * rms_scale))
+                        p.sub_((p.float() * (weight_decay * lr * rms_scale)).to(p.dtype))
+                    p.sub_((update * (lr * rms_scale)).to(p.dtype))
 
         return loss
 
@@ -410,13 +427,17 @@ class GrimoireTrainer:
         # next synchronize() call (typically eval), making it look like
         # eval is broken.  TRL does this automatically; we must too.
         if hasattr(model, "get_input_embeddings") and hasattr(model, "resize_token_embeddings"):
-            embedding_size = model.get_input_embeddings().weight.shape[0]
-            if len(tokenizer) > embedding_size:
-                logger.warning(
-                    f"Tokenizer vocab ({len(tokenizer)}) > model embeddings ({embedding_size}). "
-                    f"Resizing embeddings to match tokenizer."
-                )
-                model.resize_token_embeddings(len(tokenizer))
+            emb = model.get_input_embeddings()
+            if emb is not None:
+                embedding_size = getattr(emb, "num_embeddings", None)
+                if embedding_size is None:
+                    embedding_size = emb.weight.shape[0]
+                if len(tokenizer) > embedding_size:
+                    logger.warning(
+                        f"Tokenizer vocab ({len(tokenizer)}) > model embeddings ({embedding_size}). "
+                        f"Resizing embeddings to match tokenizer."
+                    )
+                    model.resize_token_embeddings(len(tokenizer))
 
         # Apply Liger Kernel patches (RMSNorm, RoPE, SwiGLU, GeGLU).  Must run
         # before PEFT / kbit prep because those wrap or replace the modules
@@ -446,6 +467,11 @@ class GrimoireTrainer:
             if hasattr(model, "print_trainable_parameters"):
                 model.print_trainable_parameters()
 
+        # Freeze selected modules (e.g. vision towers, embeddings, or heads in full FT)
+        freeze_stats = None
+        if config.freeze_modules:
+            freeze_stats = self._apply_freeze_modules(model, config.freeze_modules)
+
         # Disable dropout for training stability (important for preference learning)
         if config.disable_dropout:
             for module in model.modules():
@@ -469,6 +495,15 @@ class GrimoireTrainer:
             )
             if hasattr(model, "enable_input_require_grads"):
                 model.enable_input_require_grads()
+
+        # Record per-parameter floating-point dtypes before torch.compile / FSDP
+        # prepare (which may upcast trainable params to fp32 for mixed precision),
+        # so FSDP save_model() preserves original bf16/fp16 checkpoint dtypes.
+        self._initial_param_dtypes = {
+            name: p.dtype
+            for name, p in model.named_parameters(remove_duplicate=False)
+            if p.is_floating_point()
+        }
 
         # torch.compile for fused CUDA kernels (PyTorch 2.0+)
         if config.torch_compile:
@@ -529,14 +564,19 @@ class GrimoireTrainer:
                 drop_last=False,
             )
 
-        # Optimizer
-        optimizer = self._create_optimizer(model)
+        if freeze_stats is not None:
+            frozen_params, trainable_params, total_params = freeze_stats
+            pct = (100.0 * trainable_params / total_params) if total_params else 0.0
+            self._log_info(
+                f"Frozen {frozen_params:,} parameters via freeze_modules={config.freeze_modules}; "
+                f"trainable: {trainable_params:,} / {total_params:,} ({pct:.2f}%)"
+            )
 
-        # LR scheduler — step counts here are computed from the UNSHARDED
-        # dataloader (num_processes x the per-process update count).  That is
-        # the unit AcceleratedScheduler expects: it steps the scheduler
-        # num_processes times per optimizer step, so the schedule still
-        # completes exactly at the end of training.
+        # LR scheduler step count is computed from the UNSHARDED dataloader
+        # (num_processes x the per-process update count).  That is the unit
+        # AcceleratedScheduler expects: it steps the scheduler num_processes
+        # times per optimizer step, so the schedule still completes exactly at
+        # the end of training.
         scheduler_total_steps = (
             math.ceil(len(self.train_dataloader) / config.gradient_accumulation_steps)
             * config.num_epochs
@@ -547,17 +587,33 @@ class GrimoireTrainer:
             if config.warmup_steps > 0
             else int(scheduler_total_steps * config.warmup_ratio)
         )
-        lr_scheduler = _create_scheduler(
-            config.lr_scheduler,
-            optimizer=optimizer,
-            num_warmup_steps=warmup_steps,
-            num_training_steps=scheduler_total_steps,
-        )
 
-        # Prepare with accelerator (handles DDP, DeepSpeed, FSDP wrapping)
-        self.model, self.optimizer, self.train_dataloader, self.lr_scheduler = (
-            self.accelerator.prepare(model, optimizer, self.train_dataloader, lr_scheduler)
-        )
+        # Under FSDP, accelerate requires preparing the model *before* creating
+        # the optimizer so parameter views/FlatParameters match the sharded model.
+        if self.accelerator.distributed_type == DistributedType.FSDP:
+            self.model = self.accelerator.prepare(model)
+            optimizer = self._create_optimizer(self.model)
+            lr_scheduler = _create_scheduler(
+                config.lr_scheduler,
+                optimizer=optimizer,
+                num_warmup_steps=warmup_steps,
+                num_training_steps=scheduler_total_steps,
+            )
+            self.optimizer, self.train_dataloader, self.lr_scheduler = (
+                self.accelerator.prepare(optimizer, self.train_dataloader, lr_scheduler)
+            )
+        else:
+            optimizer = self._create_optimizer(model)
+            lr_scheduler = _create_scheduler(
+                config.lr_scheduler,
+                optimizer=optimizer,
+                num_warmup_steps=warmup_steps,
+                num_training_steps=scheduler_total_steps,
+            )
+            # Prepare with accelerator (handles DDP, DeepSpeed wrapping)
+            self.model, self.optimizer, self.train_dataloader, self.lr_scheduler = (
+                self.accelerator.prepare(model, optimizer, self.train_dataloader, lr_scheduler)
+            )
 
         if self.eval_dataloader is not None:
             self.eval_dataloader = self.accelerator.prepare(self.eval_dataloader)
@@ -862,21 +918,51 @@ class GrimoireTrainer:
         return self._stop_requested
 
     def save_model(self, output_dir=None):
-        """Save the final model and tokenizer."""
+        """Save the final model and tokenizer.
+
+        Note: must be called on *all* processes in distributed runs (DDP/FSDP),
+        because barriers and FSDP state-dict gathering are collective operations.
+        """
         output_dir = output_dir or self.config.output_dir
         os.makedirs(output_dir, exist_ok=True)
 
         self.accelerator.wait_for_everyone()
         unwrapped = self.accelerator.unwrap_model(self.model)
-        unwrapped.save_pretrained(
-            output_dir,
-            is_main_process=self.accelerator.is_main_process,
-            save_function=self.accelerator.save,
-        )
+        if self.accelerator.distributed_type == DistributedType.FSDP:
+            # Collective across all ranks: gathers full state dict onto rank 0
+            # (according to the FSDP plugin's state_dict_type / offload settings).
+            state_dict = self.accelerator.get_state_dict(self.model)
+            if self.accelerator.is_main_process:
+                # Accelerate's FSDP prepare upcasts trainable bf16/fp16 params to fp32
+                # when mixed_precision is active. Restore each parameter's original
+                # floating-point dtype in-place to avoid doubling checkpoint size on
+                # disk (and peak CPU RAM during save).
+                initial_dtypes = getattr(self, "_initial_param_dtypes", None)
+                if isinstance(state_dict, dict) and initial_dtypes:
+                    for k in list(state_dict.keys()):
+                        v = state_dict[k]
+                        if isinstance(v, torch.Tensor) and v.dtype == torch.float32:
+                            target_dtype = initial_dtypes.get(k)
+                            if target_dtype in (torch.bfloat16, torch.float16):
+                                state_dict[k] = v.to(dtype=target_dtype)
+                unwrapped.save_pretrained(
+                    output_dir,
+                    is_main_process=True,
+                    save_function=self.accelerator.save,
+                    state_dict=state_dict,
+                )
+            del state_dict
+        else:
+            unwrapped.save_pretrained(
+                output_dir,
+                is_main_process=self.accelerator.is_main_process,
+                save_function=self.accelerator.save,
+            )
         if self.accelerator.is_main_process:
             self.tokenizer.save_pretrained(output_dir)
             self._fix_nested_state_dict_keys(output_dir)
             self._log_info(f"Model saved to {output_dir}")
+        self.accelerator.wait_for_everyone()
 
     @staticmethod
     def _fix_nested_state_dict_keys(output_dir):
@@ -1071,7 +1157,11 @@ class GrimoireTrainer:
         emb = unwrapped.get_input_embeddings()
         if emb is None:
             return
-        vocab_size = emb.weight.shape[0]
+        # Under FSDP, emb.weight may be a sharded 1D flat parameter outside
+        # forward; num_embeddings always reflects the true vocab size.
+        vocab_size = getattr(emb, "num_embeddings", None)
+        if vocab_size is None:
+            vocab_size = emb.weight.shape[0]
 
         # Scan a few raw examples from the dataset (CPU-only, no GPU cost,
         # doesn't consume dataloader batches).
@@ -1092,6 +1182,34 @@ class GrimoireTrainer:
                         f"the model's vocabulary is smaller than expected."
                     )
 
+    @staticmethod
+    def _apply_freeze_modules(model, patterns):
+        """Freeze parameters matching any pattern in ``patterns``.
+
+        Patterns containing glob metacharacters (``*``, ``?``, ``[``) are
+        matched via :func:`fnmatch.fnmatchcase`; otherwise a substring check
+        against each parameter name is used.
+        """
+        frozen = 0
+        trainable = 0
+        total = 0
+        for name, param in model.named_parameters():
+            numel = param.numel()
+            total += numel
+            matched = any(
+                fnmatch.fnmatchcase(name, pat)
+                if any(ch in pat for ch in "*?[")
+                else (pat in name)
+                for pat in patterns
+            )
+            if matched:
+                param.requires_grad_(False)
+            if param.requires_grad:
+                trainable += numel
+            else:
+                frozen += numel
+        return frozen, trainable, total
+
     def _create_optimizer(self, model):
         no_decay = ["bias", "layer_norm.weight", "LayerNorm.weight"]
         param_groups = [
@@ -1110,6 +1228,11 @@ class GrimoireTrainer:
                 "weight_decay": 0.0,
             },
         ]
+        param_groups = [g for g in param_groups if g["params"]]
+        if not param_groups:
+            raise ValueError(
+                "No trainable parameters found — check freeze_modules or PEFT configuration."
+            )
 
         lr = self.config.learning_rate
 
@@ -1117,7 +1240,9 @@ class GrimoireTrainer:
 
         if opt in ("adamw", "adamw_torch", "adamw_hf"):
             kwargs = {}
-            if torch.cuda.is_available():
+            if torch.cuda.is_available() and all(
+                p.is_cuda for g in param_groups for p in g["params"]
+            ):
                 kwargs["fused"] = True
             return torch.optim.AdamW(param_groups, lr=lr, **kwargs)
         elif opt in ("adamw_8bit", "adamw_bnb_8bit"):
@@ -1130,7 +1255,16 @@ class GrimoireTrainer:
             import bitsandbytes as bnb
             return bnb.optim.PagedAdamW32bit(param_groups, lr=lr)
         elif opt == "adafactor":
-            return Adafactor(param_groups, lr=lr, relative_step=False, scale_parameter=False)
+            return Adafactor(
+                param_groups,
+                lr=lr,
+                relative_step=self.config.adafactor_relative_step,
+                scale_parameter=self.config.adafactor_scale_parameter,
+                warmup_init=self.config.adafactor_warmup_init,
+                decay_rate=self.config.adafactor_decay_rate,
+                beta1=self.config.adafactor_beta1,
+                clip_threshold=self.config.adafactor_clip_threshold,
+            )
         elif opt == "muon":
             return self._create_muon_optimizer(model, lr)
         elif opt == "sgd":
@@ -1165,17 +1299,26 @@ class GrimoireTrainer:
                 adam_decay_params.append(param)
 
         adam_lr = lr * 0.1
-        kwargs = {}
-        if torch.cuda.is_available():
-            kwargs["fused"] = True
-        adam_optimizer = torch.optim.AdamW(
-            [
+        adam_groups = [
+            g
+            for g in (
                 {"params": adam_decay_params, "weight_decay": self.config.weight_decay},
                 {"params": adam_no_decay_params, "weight_decay": 0.0},
-            ],
-            lr=adam_lr,
-            **kwargs,
-        )
+            )
+            if g["params"]
+        ]
+        adam_optimizer = None
+        if adam_groups:
+            kwargs = {}
+            if torch.cuda.is_available() and all(
+                p.is_cuda for g in adam_groups for p in g["params"]
+            ):
+                kwargs["fused"] = True
+            adam_optimizer = torch.optim.AdamW(
+                adam_groups,
+                lr=adam_lr,
+                **kwargs,
+            )
 
         return Muon(muon_params, lr=lr, momentum=0.95, adam_optimizer=adam_optimizer)
 
