@@ -326,3 +326,39 @@ class TestFSDPLifecycle:
         else:
             unwrapped.save_pretrained.assert_not_called()
             trainer.tokenizer.save_pretrained.assert_not_called()
+
+    def test_fsdp_save_model_restores_initial_param_dtypes(self, tmp_path):
+        trainer = object.__new__(GrimoireTrainer)
+        trainer.config = TrainingConfig(output_dir=str(tmp_path))
+        trainer._initial_param_dtypes = {
+            "layer.weight": torch.bfloat16,
+            "half.weight": torch.float16,
+            "norm.weight": torch.float32,
+        }
+        unwrapped = MagicMock()
+        trainer.model = MagicMock()
+        trainer.tokenizer = MagicMock()
+        trainer.accelerator = MagicMock()
+        trainer.accelerator.distributed_type = DistributedType.FSDP
+        trainer.accelerator.is_main_process = True
+        trainer.accelerator.unwrap_model.return_value = unwrapped
+        # Simulate FSDP mixed_precision upcasting trainable params to float32
+        gathered = {
+            "layer.weight": torch.ones(4, dtype=torch.float32),
+            "half.weight": torch.ones(4, dtype=torch.float32),
+            "norm.weight": torch.ones(4, dtype=torch.float32),
+            "rotary.inv_freq": torch.ones(4, dtype=torch.float32),  # fp32 buffer
+            "step_count": torch.tensor([3], dtype=torch.int64),
+        }
+        trainer.accelerator.get_state_dict.return_value = gathered
+
+        out = str(tmp_path / "saved_bf16")
+        trainer.save_model(out)
+
+        saved_sd = unwrapped.save_pretrained.call_args.kwargs["state_dict"]
+        assert saved_sd["layer.weight"].dtype == torch.bfloat16
+        assert saved_sd["half.weight"].dtype == torch.float16
+        assert saved_sd["norm.weight"].dtype == torch.float32
+        assert saved_sd["rotary.inv_freq"].dtype == torch.float32
+        assert saved_sd["step_count"].dtype == torch.int64
+

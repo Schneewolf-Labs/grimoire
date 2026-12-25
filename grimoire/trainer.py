@@ -496,6 +496,15 @@ class GrimoireTrainer:
             if hasattr(model, "enable_input_require_grads"):
                 model.enable_input_require_grads()
 
+        # Record per-parameter floating-point dtypes before torch.compile / FSDP
+        # prepare (which may upcast trainable params to fp32 for mixed precision),
+        # so FSDP save_model() preserves original bf16/fp16 checkpoint dtypes.
+        self._initial_param_dtypes = {
+            name: p.dtype
+            for name, p in model.named_parameters(remove_duplicate=False)
+            if p.is_floating_point()
+        }
+
         # torch.compile for fused CUDA kernels (PyTorch 2.0+)
         if config.torch_compile:
             # dynamic=True: batch sequence lengths vary step to step; avoid
@@ -924,12 +933,25 @@ class GrimoireTrainer:
             # (according to the FSDP plugin's state_dict_type / offload settings).
             state_dict = self.accelerator.get_state_dict(self.model)
             if self.accelerator.is_main_process:
+                # Accelerate's FSDP prepare upcasts trainable bf16/fp16 params to fp32
+                # when mixed_precision is active. Restore each parameter's original
+                # floating-point dtype in-place to avoid doubling checkpoint size on
+                # disk (and peak CPU RAM during save).
+                initial_dtypes = getattr(self, "_initial_param_dtypes", None)
+                if isinstance(state_dict, dict) and initial_dtypes:
+                    for k in list(state_dict.keys()):
+                        v = state_dict[k]
+                        if isinstance(v, torch.Tensor) and v.dtype == torch.float32:
+                            target_dtype = initial_dtypes.get(k)
+                            if target_dtype in (torch.bfloat16, torch.float16):
+                                state_dict[k] = v.to(dtype=target_dtype)
                 unwrapped.save_pretrained(
                     output_dir,
                     is_main_process=True,
                     save_function=self.accelerator.save,
                     state_dict=state_dict,
                 )
+            del state_dict
         else:
             unwrapped.save_pretrained(
                 output_dir,
