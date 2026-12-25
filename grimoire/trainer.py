@@ -92,7 +92,7 @@ class Muon(torch.optim.Optimizer):
             ns_steps = group["ns_steps"]
 
             for p in group["params"]:
-                if p.grad is None:
+                if p.grad is None or p.numel() == 0 or p.grad.numel() == 0:
                     continue
                 g = p.grad
 
@@ -255,7 +255,9 @@ class Adafactor(torch.optim.Optimizer):
 
     @staticmethod
     def _rms(tensor):
-        return tensor.norm(2) / (tensor.numel() ** 0.5)
+        if tensor.numel() == 0:
+            return tensor.new_zeros((), dtype=torch.float32)
+        return tensor.float().norm(2) / (tensor.numel() ** 0.5)
 
     @staticmethod
     def _decay_rate(step, decay_rate):
@@ -264,7 +266,7 @@ class Adafactor(torch.optim.Optimizer):
     @staticmethod
     def _rms_scale(param):
         # Tensor result (no host sync); applied via tensor math in step()
-        return (param.norm(2) / (param.numel() ** 0.5)).clamp(min=1.0)
+        return (param.float().norm(2) / (param.numel() ** 0.5)).clamp(min=1.0)
 
     @staticmethod
     def _relative_lr(warmup_init, step):
@@ -297,21 +299,28 @@ class Adafactor(torch.optim.Optimizer):
                 state = self.state[p]
                 factored = grad.dim() >= 2
 
+                # Keep optimizer state in fp32 so small eps1 (1e-30) and squared
+                # gradients never underflow to zero in bf16/fp16 (which would
+                # produce 0 * inf = NaN on zero rows/cols or unrouted MoE experts).
                 if len(state) == 0:
                     state["step"] = 0
                     if factored:
                         state["exp_avg_sq_row"] = torch.zeros(
-                            grad.shape[:-1], dtype=grad.dtype, device=grad.device
+                            grad.shape[:-1], dtype=torch.float32, device=grad.device
                         )
                         state["exp_avg_sq_col"] = torch.zeros(
                             grad.shape[:-2] + grad.shape[-1:],
-                            dtype=grad.dtype,
+                            dtype=torch.float32,
                             device=grad.device,
                         )
                     else:
-                        state["exp_avg_sq"] = torch.zeros_like(grad)
+                        state["exp_avg_sq"] = torch.zeros(
+                            grad.shape, dtype=torch.float32, device=grad.device
+                        )
                     if beta1 is not None:
-                        state["exp_avg"] = torch.zeros_like(grad)
+                        state["exp_avg"] = torch.zeros(
+                            grad.shape, dtype=torch.float32, device=grad.device
+                        )
 
                 state["step"] += 1
 
@@ -328,24 +337,31 @@ class Adafactor(torch.optim.Optimizer):
                 # Second moment decay
                 rho = min(self._decay_rate(state["step"], decay_rate), 1.0 - eps2)
 
-                grad_sq = grad.square()
+                grad_fp32 = grad.float()
+                # Add eps1 per Shazeer & Stern (2018) so zero rows/cols and
+                # all-zero gradients (e.g. unrouted MoE experts) stay finite.
+                grad_sq = grad_fp32.square().add_(eps1)
                 if factored:
                     v_r = state["exp_avg_sq_row"]
                     v_c = state["exp_avg_sq_col"]
                     v_r.mul_(rho).add_(grad_sq.mean(dim=-1), alpha=1.0 - rho)
                     v_c.mul_(rho).add_(grad_sq.mean(dim=-2), alpha=1.0 - rho)
-                    # Reconstruct: v ≈ (v_r / mean(v_r)) ⊗ v_c
+                    # Reconstruct rsqrt separately so r_factor * c_factor cannot
+                    # underflow to 0 before rsqrt() (0 * inf = NaN).
                     r_factor = (
-                        v_r / v_r.mean(dim=-1, keepdim=True).clamp(min=eps1)
-                    ).unsqueeze(-1)
-                    c_factor = v_c.unsqueeze(-2)
-                    update = grad * (r_factor * c_factor).rsqrt()
+                        (v_r / v_r.mean(dim=-1, keepdim=True).clamp(min=eps1))
+                        .clamp(min=eps1)
+                        .rsqrt()
+                        .unsqueeze(-1)
+                    )
+                    c_factor = v_c.clamp(min=eps1).rsqrt().unsqueeze(-2)
+                    update = grad_fp32 * r_factor * c_factor
                 else:
                     v = state["exp_avg_sq"]
                     v.mul_(rho).add_(grad_sq, alpha=1.0 - rho)
-                    update = grad * v.clamp(min=eps1).rsqrt()
+                    update = grad_fp32 * v.clamp(min=eps1).rsqrt()
 
-                del grad_sq
+                del grad_sq, grad_fp32
                 # RMS clipping: divide by max(1, rms / threshold) on-device.
                 # A zero update clamps to 1.0 (no-op) — no host sync needed.
                 update.div_((self._rms(update) / clip_threshold).clamp_(min=1.0))
@@ -359,13 +375,13 @@ class Adafactor(torch.optim.Optimizer):
                     # Weight decay (decoupled)
                     if weight_decay > 0:
                         p.add_(p, alpha=-weight_decay * lr)
-                    p.add_(update, alpha=-lr)
+                    p.add_(update.to(p.dtype), alpha=-lr)
                 else:
                     # Tensor-valued lr: never pass it as alpha= (would sync).
                     # Out-of-place mul so exp_avg (momentum) isn't mutated.
                     if weight_decay > 0:
-                        p.mul_(1.0 - weight_decay * lr * rms_scale)
-                    p.sub_(update * (lr * rms_scale))
+                        p.sub_((p.float() * (weight_decay * lr * rms_scale)).to(p.dtype))
+                    p.sub_((update * (lr * rms_scale)).to(p.dtype))
 
         return loss
 

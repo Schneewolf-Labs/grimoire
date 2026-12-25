@@ -158,6 +158,41 @@ class TestAdafactorAndOptimizerSafety:
         assert torch.isfinite(non_empty).all()
         assert (non_empty < 1.0).all()
 
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize("shape", [(8, 6), (2, 4, 6), (8,)], ids=["2d", "3d_moe", "1d"])
+    def test_adafactor_zero_rows_cols_and_all_zero_grads_stay_finite(self, dtype, shape):
+        """Zero rows/cols and all-zero first-step grads (e.g. unrouted MoE experts)
+        must never produce NaN/Inf in fp32 or bf16."""
+        torch.manual_seed(0)
+        p_partial = nn.Parameter(torch.randn(shape, dtype=dtype))
+        p_zero = nn.Parameter(torch.randn(shape, dtype=dtype))
+        p_zero_init = p_zero.detach().clone()
+
+        opt = Adafactor([p_partial, p_zero], lr=1e-2, scale_parameter=True, weight_decay=0.0)
+
+        for step in range(3):
+            g = torch.randn(shape, dtype=dtype)
+            if len(shape) >= 2:
+                g[..., 0, :] = 0.0  # zero row
+                g[..., :, 0] = 0.0  # zero col
+            else:
+                g[0] = 0.0
+            p_partial.grad = g
+            # All-zero gradient from step 1 (simulates unrouted MoE expert)
+            p_zero.grad = torch.zeros(shape, dtype=dtype)
+            opt.step()
+
+            assert torch.isfinite(p_partial).all(), f"Non-finite p_partial at step {step}"
+            assert torch.isfinite(p_zero).all(), f"Non-finite p_zero at step {step}"
+
+        # Unrouted expert stays unchanged when weight_decay=0
+        assert torch.equal(p_zero.detach(), p_zero_init)
+        # Optimizer state is kept in float32 even for bf16 parameters
+        for st in opt.state.values():
+            for k, v in st.items():
+                if isinstance(v, torch.Tensor):
+                    assert v.dtype == torch.float32
+
     def test_create_optimizer_skips_empty_groups_and_cpu_fused(self, tmp_path):
         # Model with no bias/norm params -> no_decay group is empty
         class BiasFreeModel(nn.Module):
